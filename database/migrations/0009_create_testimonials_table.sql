@@ -1,0 +1,10 @@
+CREATE TABLE IF NOT EXISTS testimonials (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  customer_name VARCHAR(100) NOT NULL,
+  initials VARCHAR(5),
+  rating TINYINT NOT NULL DEFAULT 5,
+  product_name VARCHAR(150),
+  review_text TEXT NOT NULL,
+  priority INT NOT NULL DEFAULT 1,
+  is_enabled TINYINT(1) NOT NULL DEFAULT 1
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

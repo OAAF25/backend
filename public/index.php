@@ -1,0 +1,78 @@
+<?php
+/**
+ * Front controller — every request hits this file (see .htaccess),
+ * which loads env/config, sets CORS for the React dev server, and
+ * hands off to the Router.
+ */
+require __DIR__ . '/../vendor/autoload.php';
+
+$dotenv = Dotenv\Dotenv::createImmutable(__DIR__ . '/..');
+$dotenv->load();
+
+use App\Router;
+use App\Controllers\AuthController;
+use App\Controllers\ProductController;
+use App\Controllers\ContentController;
+use App\Controllers\OrderController;
+use App\Controllers\ReviewController;
+
+$allowedOrigin = $_ENV['FRONTEND_URL'] ?? 'http://localhost:5173';
+header("Access-Control-Allow-Origin: {$allowedOrigin}");
+header('Access-Control-Allow-Credentials: true');
+header('Access-Control-Allow-Headers: Content-Type');
+header('Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS');
+
+if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
+    http_response_code(204);
+    exit;
+}
+
+$router = new Router();
+
+// Auth — one login/session for everyone; role ('user'/'admin') on the user decides access
+$router->post('/api/auth/signup', [AuthController::class, 'signup']);
+$router->post('/api/auth/login', [AuthController::class, 'login']);
+$router->post('/api/auth/logout', [AuthController::class, 'logout']);
+$router->get('/api/auth/me', [AuthController::class, 'me']);
+
+// Public catalog + homepage content
+$router->get('/api/products', [ProductController::class, 'index']);
+$router->get('/api/products/{id}', [ProductController::class, 'show']);
+$router->get('/api/content/{section}', [ContentController::class, 'index']);
+$router->get('/api/featured', [ContentController::class, 'featuredIndex']);
+$router->get('/api/reviews', [ReviewController::class, 'index']);
+$router->post('/api/reviews', [ReviewController::class, 'store']);
+
+// Customer orders
+$router->post('/api/orders', [OrderController::class, 'store']);
+$router->get('/api/orders', [OrderController::class, 'myOrders']);
+
+// Admin: products
+$router->get('/api/admin/products', [ProductController::class, 'adminIndex']);
+$router->post('/api/admin/products', [ProductController::class, 'store']);
+$router->put('/api/admin/products/{id}', [ProductController::class, 'update']);
+$router->put('/api/admin/products/{id}/visibility', [ProductController::class, 'setVisibility']);
+$router->delete('/api/admin/products/{id}', [ProductController::class, 'destroy']);
+
+// Admin: homepage content (categories / gallery / testimonials)
+$router->get('/api/admin/content/{section}', [ContentController::class, 'adminIndex']);
+$router->post('/api/admin/content/{section}', [ContentController::class, 'store']);
+$router->put('/api/admin/content/{section}/{id}', [ContentController::class, 'update']);
+$router->delete('/api/admin/content/{section}/{id}', [ContentController::class, 'destroy']);
+$router->put('/api/admin/featured', [ContentController::class, 'saveFeatured']);
+
+// Admin: orders + sales
+$router->get('/api/admin/orders', [OrderController::class, 'adminIndex']);
+$router->get('/api/admin/orders/{id}', [OrderController::class, 'show']);
+$router->put('/api/admin/orders/{id}/advance', [OrderController::class, 'advance']);
+$router->put('/api/admin/orders/{id}/confirm-delivery', [OrderController::class, 'confirmDelivery']);
+$router->put('/api/admin/orders/{id}/cancel', [OrderController::class, 'cancel']);
+$router->get('/api/admin/sales', [OrderController::class, 'salesStats']);
+
+// Admin: reviews
+$router->get('/api/admin/reviews', [ReviewController::class, 'adminIndex']);
+$router->post('/api/admin/reviews', [ReviewController::class, 'adminStore']);
+$router->put('/api/admin/reviews/{id}', [ReviewController::class, 'update']);
+$router->delete('/api/admin/reviews/{id}', [ReviewController::class, 'destroy']);
+
+$router->dispatch($_SERVER['REQUEST_METHOD'], $_SERVER['REQUEST_URI']);
