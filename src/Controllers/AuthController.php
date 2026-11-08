@@ -4,12 +4,19 @@ namespace App\Controllers;
 use App\Database;
 use App\Response;
 use App\Middleware\Auth;
+use App\Middleware\Csrf;
 
 class AuthController
 {
     private function body(): array
     {
         return json_decode(file_get_contents('php://input'), true) ?? [];
+    }
+
+    /** GET /api/auth/csrf-token — issues (or returns) this session's CSRF token */
+    public function csrfToken(): void
+    {
+        Response::ok(['csrf_token' => Csrf::token()]);
     }
 
     /** POST /api/auth/signup */

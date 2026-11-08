@@ -15,11 +15,12 @@ use App\Controllers\ProductController;
 use App\Controllers\ContentController;
 use App\Controllers\OrderController;
 use App\Controllers\ReviewController;
+use App\Middleware\Csrf;
 
 $allowedOrigin = $_ENV['FRONTEND_URL'] ?? 'http://localhost:5173';
 header("Access-Control-Allow-Origin: {$allowedOrigin}");
 header('Access-Control-Allow-Credentials: true');
-header('Access-Control-Allow-Headers: Content-Type');
+header('Access-Control-Allow-Headers: Content-Type, X-CSRF-Token');
 header('Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS');
 
 if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
@@ -27,9 +28,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
     exit;
 }
 
+// Every state-changing request must carry this session's CSRF token (see
+// Middleware\Csrf) — checked once here instead of per-controller so no
+// route can accidentally be left unprotected.
+if (in_array($_SERVER['REQUEST_METHOD'], ['POST', 'PUT', 'DELETE', 'PATCH'], true)) {
+    Csrf::verify();
+}
+
 $router = new Router();
 
 // Auth — one login/session for everyone; role ('user'/'admin') on the user decides access
+$router->get('/api/auth/csrf-token', [AuthController::class, 'csrfToken']);
 $router->post('/api/auth/signup', [AuthController::class, 'signup']);
 $router->post('/api/auth/login', [AuthController::class, 'login']);
 $router->post('/api/auth/logout', [AuthController::class, 'logout']);
