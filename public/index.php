@@ -53,9 +53,11 @@ $router->get('/api/reviews', [ReviewController::class, 'index']);
 $router->post('/api/reviews', [ReviewController::class, 'store']);
 
 // Customer orders
+$router->post('/api/payments/razorpay/order', [OrderController::class, 'createRazorpayOrder']);
 $router->post('/api/orders', [OrderController::class, 'store']);
 $router->get('/api/orders', [OrderController::class, 'myOrders']);
 $router->get('/api/orders/{id}', [OrderController::class, 'myOrder']);
+$router->put('/api/orders/{id}/cancel', [OrderController::class, 'myCancel']);
 
 // Admin: products
 $router->get('/api/admin/products', [ProductController::class, 'adminIndex']);
@@ -77,6 +79,8 @@ $router->get('/api/admin/orders/{id}', [OrderController::class, 'show']);
 $router->put('/api/admin/orders/{id}/advance', [OrderController::class, 'advance']);
 $router->put('/api/admin/orders/{id}/confirm-delivery', [OrderController::class, 'confirmDelivery']);
 $router->put('/api/admin/orders/{id}/cancel', [OrderController::class, 'cancel']);
+$router->put('/api/admin/orders/{id}/retry-refund', [OrderController::class, 'retryRefund']);
+$router->put('/api/admin/orders/{id}/restore', [OrderController::class, 'restore']);
 $router->put('/api/admin/orders/{id}/ship-delhivery', [OrderController::class, 'shipDelhivery']);
 $router->get('/api/admin/orders/{id}/delhivery-tracking', [OrderController::class, 'trackDelhivery']);
 $router->get('/api/admin/sales', [OrderController::class, 'salesStats']);

@@ -1,0 +1,1 @@
+ALTER TABLE orders ADD COLUMN refund_error VARCHAR(255) NULL;

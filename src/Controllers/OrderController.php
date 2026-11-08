@@ -5,6 +5,7 @@ use App\Database;
 use App\Response;
 use App\Middleware\Auth;
 use App\Services\DelhiveryService;
+use App\Services\RazorpayService;
 
 class OrderController
 {
@@ -27,6 +28,43 @@ class OrderController
             ->execute([$orderId, $status]);
     }
 
+    /** POST /api/payments/razorpay/order — creates the Razorpay order for the cart total and remembers it server-side for verification at checkout */
+    public function createRazorpayOrder(): void
+    {
+        $userId = Auth::requireUser();
+        $b = $this->body();
+        $items = $b['items'] ?? [];
+        if (!$items) {
+            Response::error('Your cart is empty.');
+        }
+
+        $total = 0;
+        foreach ($items as $it) {
+            $total += ($it['price'] * $it['qty']);
+        }
+
+        try {
+            $order = (new RazorpayService())->createOrder($total, 'OAA-' . time() . '-' . $userId);
+        } catch (\Throwable $e) {
+            Response::error('Could not start payment. Please try again.', 502);
+        }
+
+        // Remembered here (not trusted from the client) so store() can cross-check
+        // the signed amount actually matches this cart before creating the order.
+        Auth::start();
+        $_SESSION['pending_razorpay'] = [
+            'order_id' => $order['id'],
+            'amount' => $total,
+            'user_id' => $userId,
+        ];
+
+        Response::ok([
+            'order_id' => $order['id'],
+            'amount' => $order['amount'],
+            'key_id' => $_ENV['RAZORPAY_KEY_ID'] ?? '',
+        ]);
+    }
+
     /** POST /api/orders — place an order from the cart payload the client sends */
     public function store(): void
     {
@@ -34,27 +72,57 @@ class OrderController
         $b = $this->body();
         $items = $b['items'] ?? [];
         $address = $b['address'] ?? [];
+        $paymentMethod = $b['payment_method'] ?? 'COD';
 
         if (!$items) {
             Response::error('Your cart is empty.');
+        }
+
+        $total = 0;
+        foreach ($items as $it) {
+            $total += ($it['price'] * $it['qty']);
+        }
+
+        $razorpayOrderId = null;
+        $razorpayPaymentId = null;
+
+        if ($paymentMethod === 'Razorpay') {
+            $rOrderId = $b['razorpay_order_id'] ?? '';
+            $rPaymentId = $b['razorpay_payment_id'] ?? '';
+            $rSignature = $b['razorpay_signature'] ?? '';
+            if (!$rOrderId || !$rPaymentId || !$rSignature) {
+                Response::error('Payment was not completed.');
+            }
+
+            Auth::start();
+            $pending = $_SESSION['pending_razorpay'] ?? null;
+            if (
+                !$pending || $pending['order_id'] !== $rOrderId || $pending['user_id'] !== $userId
+                || abs($pending['amount'] - $total) > 0.01
+            ) {
+                Response::error('This payment does not match your cart. Please try checking out again.');
+            }
+
+            if (!(new RazorpayService())->verifyPayment($rOrderId, $rPaymentId, $rSignature)) {
+                Response::error('Payment verification failed.');
+            }
+
+            unset($_SESSION['pending_razorpay']);
+            $razorpayOrderId = $rOrderId;
+            $razorpayPaymentId = $rPaymentId;
         }
 
         $pdo = Database::conn();
         $pdo->beginTransaction();
 
         try {
-            $total = 0;
-            foreach ($items as $it) {
-                $total += ($it['price'] * $it['qty']);
-            }
-
             $stmt = $pdo->prepare(
-                "INSERT INTO orders (order_code, user_id, total_amount, payment_method, address_name, address_phone, address_line, address_city, address_pin)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                "INSERT INTO orders (order_code, user_id, total_amount, payment_method, razorpay_order_id, razorpay_payment_id, address_name, address_phone, address_line, address_city, address_pin)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             );
             $code = $this->orderCode();
             $stmt->execute([
-                $code, $userId, $total, $b['payment_method'] ?? 'Razorpay',
+                $code, $userId, $total, $paymentMethod, $razorpayOrderId, $razorpayPaymentId,
                 $address['name'] ?? '', $address['phone'] ?? '', $address['line'] ?? '',
                 $address['city'] ?? '', $address['pin'] ?? '',
             ]);
@@ -91,6 +159,7 @@ class OrderController
         $orders = $stmt->fetchAll();
         foreach ($orders as &$o) {
             $o['items'] = $this->itemsFor($pdo, $o['id']);
+            unset($o['refund_error']); // raw Razorpay error text — admin/merchant debugging detail only
         }
         Response::ok(['orders' => $orders]);
     }
@@ -107,7 +176,80 @@ class OrderController
             Response::error('Order not found.', 404);
         }
         $order['items'] = $this->itemsFor($pdo, (int) $order['id']);
+        unset($order['refund_error']); // raw Razorpay error text — admin/merchant debugging detail only
         Response::ok(['order' => $order]);
+    }
+
+    /** PUT /api/orders/{code}/cancel — a customer cancelling their own order, only while it's still safe to (before it ships) */
+    public function myCancel(string $code): void
+    {
+        $userId = Auth::requireUser();
+        $pdo = Database::conn();
+        $stmt = $pdo->prepare("SELECT id, status, payment_method, razorpay_payment_id, refund_id FROM orders WHERE order_code = ? AND user_id = ?");
+        $stmt->execute([$code, $userId]);
+        $order = $stmt->fetch();
+        if (!$order) {
+            Response::error('Order not found.', 404);
+        }
+        if (!in_array($order['status'], ['Placed', 'Confirmed'], true)) {
+            Response::error('This order can no longer be cancelled — it has already shipped.');
+        }
+
+        $pdo->prepare("UPDATE orders SET status = 'Cancelled' WHERE id = ?")->execute([$order['id']]);
+        $this->logStatus($pdo, (int) $order['id'], 'Cancelled');
+
+        $refund = $this->refundIfPaid($pdo, $order);
+        // The customer only ever sees a generic outcome — refundIfPaid()'s
+        // message carries the raw Razorpay error text, which is merchant/
+        // admin-facing debugging detail (account balance, dashboard links,
+        // etc.) and must never reach the customer.
+        $customerMessage = $refund['refunded']
+            ? 'Refund initiated — it will reflect in 5-7 business days.'
+            : 'Your order has been cancelled.';
+        Response::ok(['refunded' => $refund['refunded'], 'refund_message' => $customerMessage]);
+    }
+
+    /**
+     * Refunds a Razorpay payment on cancellation, in full, if one exists and
+     * hasn't already been refunded. Never blocks the cancellation itself —
+     * if the refund call fails, the order still ends up Cancelled and the
+     * caller is told so they can follow up manually.
+     */
+    private function refundIfPaid(\PDO $pdo, array $order): array
+    {
+        if ($order['payment_method'] !== 'Razorpay' || !$order['razorpay_payment_id'] || $order['refund_id']) {
+            return ['refunded' => false, 'message' => null];
+        }
+
+        try {
+            $refund = (new RazorpayService())->refundPayment($order['razorpay_payment_id']);
+            $pdo->prepare("UPDATE orders SET refund_id = ?, refund_status = ?, refund_error = NULL WHERE id = ?")
+                ->execute([$refund['id'], $refund['status'], $order['id']]);
+            return ['refunded' => true, 'message' => 'Refund initiated — it will reflect in 5-7 business days.'];
+        } catch (\Throwable $e) {
+            $pdo->prepare("UPDATE orders SET refund_status = 'failed', refund_error = ? WHERE id = ?")
+                ->execute([substr($e->getMessage(), 0, 255), $order['id']]);
+            return ['refunded' => false, 'message' => 'The order was cancelled, but the automatic refund failed: ' . $e->getMessage()];
+        }
+    }
+
+    /** PUT /api/admin/orders/{id}/retry-refund — manually retries a failed automatic refund */
+    public function retryRefund(string $id): void
+    {
+        Auth::requireAdmin();
+        $pdo = Database::conn();
+        $stmt = $pdo->prepare("SELECT id, payment_method, razorpay_payment_id, refund_id FROM orders WHERE id = ?");
+        $stmt->execute([$id]);
+        $order = $stmt->fetch();
+        if (!$order) {
+            Response::error('Order not found.', 404);
+        }
+        if ($order['refund_id']) {
+            Response::error('This order has already been refunded.');
+        }
+
+        $refund = $this->refundIfPaid($pdo, $order);
+        Response::ok(['refunded' => $refund['refunded'], 'refund_message' => $refund['message']]);
     }
 
     private function itemsFor(\PDO $pdo, int $orderId): array
@@ -283,9 +425,57 @@ class OrderController
     {
         Auth::requireAdmin();
         $pdo = Database::conn();
+
+        $stmt = $pdo->prepare("SELECT id, payment_method, razorpay_payment_id, refund_id FROM orders WHERE id = ?");
+        $stmt->execute([$id]);
+        $order = $stmt->fetch();
+        if (!$order) {
+            Response::error('Order not found.', 404);
+        }
+
         $pdo->prepare("UPDATE orders SET status = 'Cancelled' WHERE id = ?")->execute([$id]);
         $this->logStatus($pdo, (int) $id, 'Cancelled');
-        Response::ok();
+
+        $refund = $this->refundIfPaid($pdo, $order);
+        Response::ok(['refunded' => $refund['refunded'], 'refund_message' => $refund['message']]);
+    }
+
+    /**
+     * PUT /api/admin/orders/{id}/restore — un-cancels an order, restoring it
+     * to whatever status it was in right before it was cancelled. Blocked
+     * once a refund has actually gone through, since there's no way to
+     * un-refund the money — the order would be "active" with no payment
+     * behind it.
+     */
+    public function restore(string $id): void
+    {
+        Auth::requireAdmin();
+        $pdo = Database::conn();
+
+        $stmt = $pdo->prepare("SELECT id, status, refund_id FROM orders WHERE id = ?");
+        $stmt->execute([$id]);
+        $order = $stmt->fetch();
+        if (!$order) {
+            Response::error('Order not found.', 404);
+        }
+        if ($order['status'] !== 'Cancelled') {
+            Response::error('Only a cancelled order can be restored.');
+        }
+        if ($order['refund_id']) {
+            Response::error('This order was already refunded — restoring it would leave it active with no payment behind it. Place a new order instead.');
+        }
+
+        $prevStmt = $pdo->prepare(
+            "SELECT status FROM order_status_history WHERE order_id = ? AND status != 'Cancelled' ORDER BY id DESC LIMIT 1"
+        );
+        $prevStmt->execute([$id]);
+        $restoredStatus = $prevStmt->fetchColumn() ?: 'Placed';
+
+        $pdo->prepare("UPDATE orders SET status = ?, refund_status = NULL, refund_error = NULL WHERE id = ?")
+            ->execute([$restoredStatus, $id]);
+        $this->logStatus($pdo, (int) $id, $restoredStatus);
+
+        Response::ok(['status' => $restoredStatus]);
     }
 
     /** GET /api/admin/sales?from=&to= — stat totals for the Sales panel */
