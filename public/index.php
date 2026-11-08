@@ -46,6 +46,7 @@ $router->post('/api/reviews', [ReviewController::class, 'store']);
 // Customer orders
 $router->post('/api/orders', [OrderController::class, 'store']);
 $router->get('/api/orders', [OrderController::class, 'myOrders']);
+$router->get('/api/orders/{id}', [OrderController::class, 'myOrder']);
 
 // Admin: products
 $router->get('/api/admin/products', [ProductController::class, 'adminIndex']);

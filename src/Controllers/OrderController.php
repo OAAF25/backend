@@ -95,6 +95,21 @@ class OrderController
         Response::ok(['orders' => $orders]);
     }
 
+    /** GET /api/orders/{code} — a single order (by order_code), scoped to the logged-in customer who placed it */
+    public function myOrder(string $code): void
+    {
+        $userId = Auth::requireUser();
+        $pdo = Database::conn();
+        $stmt = $pdo->prepare("SELECT * FROM orders WHERE order_code = ? AND user_id = ?");
+        $stmt->execute([$code, $userId]);
+        $order = $stmt->fetch();
+        if (!$order) {
+            Response::error('Order not found.', 404);
+        }
+        $order['items'] = $this->itemsFor($pdo, (int) $order['id']);
+        Response::ok(['order' => $order]);
+    }
+
     private function itemsFor(\PDO $pdo, int $orderId): array
     {
         $stmt = $pdo->prepare("SELECT * FROM order_items WHERE order_id = ?");
@@ -141,18 +156,18 @@ class OrderController
         Response::ok(['orders' => $orders]);
     }
 
-    /** GET /api/admin/orders/{id} — single order detail, for the drawer / invoice */
-    public function show(string $id): void
+    /** GET /api/admin/orders/{code} — single order detail (by order_code), for the detail page / invoice */
+    public function show(string $code): void
     {
         Auth::requireAdmin();
         $pdo = Database::conn();
-        $stmt = $pdo->prepare("SELECT o.*, u.name AS user_name, u.email AS user_email FROM orders o JOIN users u ON u.id = o.user_id WHERE o.id = ?");
-        $stmt->execute([$id]);
+        $stmt = $pdo->prepare("SELECT o.*, u.name AS user_name, u.email AS user_email FROM orders o JOIN users u ON u.id = o.user_id WHERE o.order_code = ?");
+        $stmt->execute([$code]);
         $order = $stmt->fetch();
         if (!$order) {
             Response::error('Order not found.', 404);
         }
-        $order['items'] = $this->itemsFor($pdo, (int) $id);
+        $order['items'] = $this->itemsFor($pdo, (int) $order['id']);
         Response::ok(['order' => $order]);
     }
 
