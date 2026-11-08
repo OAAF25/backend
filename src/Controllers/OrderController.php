@@ -191,8 +191,8 @@ class OrderController
         if (!$order) {
             Response::error('Order not found.', 404);
         }
-        if (!in_array($order['status'], ['Placed', 'Confirmed'], true)) {
-            Response::error('This order can no longer be cancelled — it has already shipped.');
+        if ($order['status'] !== 'Placed') {
+            Response::error('This order can no longer be cancelled — it has already been confirmed.');
         }
 
         $pdo->prepare("UPDATE orders SET status = 'Cancelled' WHERE id = ?")->execute([$order['id']]);
