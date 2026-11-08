@@ -15,6 +15,7 @@ use App\Controllers\ProductController;
 use App\Controllers\ContentController;
 use App\Controllers\OrderController;
 use App\Controllers\ReviewController;
+use App\Controllers\UploadController;
 use App\Middleware\Csrf;
 
 $allowedOrigin = $_ENV['FRONTEND_URL'] ?? 'http://localhost:5173';
@@ -65,6 +66,9 @@ $router->post('/api/admin/products', [ProductController::class, 'store']);
 $router->put('/api/admin/products/{id}', [ProductController::class, 'update']);
 $router->put('/api/admin/products/{id}/visibility', [ProductController::class, 'setVisibility']);
 $router->delete('/api/admin/products/{id}', [ProductController::class, 'destroy']);
+
+// Admin: image uploads (products / categories / gallery)
+$router->post('/api/admin/upload', [UploadController::class, 'store']);
 
 // Admin: homepage content (categories / gallery / testimonials)
 $router->get('/api/admin/content/{section}', [ContentController::class, 'adminIndex']);
