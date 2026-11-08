@@ -1,0 +1,1 @@
+ALTER TABLE products ADD COLUMN weight_grams INT NOT NULL DEFAULT 150;

@@ -67,6 +67,8 @@ $router->get('/api/admin/orders/{id}', [OrderController::class, 'show']);
 $router->put('/api/admin/orders/{id}/advance', [OrderController::class, 'advance']);
 $router->put('/api/admin/orders/{id}/confirm-delivery', [OrderController::class, 'confirmDelivery']);
 $router->put('/api/admin/orders/{id}/cancel', [OrderController::class, 'cancel']);
+$router->put('/api/admin/orders/{id}/ship-delhivery', [OrderController::class, 'shipDelhivery']);
+$router->get('/api/admin/orders/{id}/delhivery-tracking', [OrderController::class, 'trackDelhivery']);
 $router->get('/api/admin/sales', [OrderController::class, 'salesStats']);
 
 // Admin: reviews

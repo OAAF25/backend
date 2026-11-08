@@ -70,8 +70,8 @@ class ProductController
         $b = $this->body();
         $pdo = Database::conn();
         $stmt = $pdo->prepare(
-            "INSERT INTO products (category_id, name, description, color, color_label, color_hex, size, sizes, price, bulk_price, image_url, gallery, badge_tag, rating, reviews_count)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "INSERT INTO products (category_id, name, description, color, color_label, color_hex, size, sizes, price, bulk_price, image_url, gallery, badge_tag, rating, reviews_count, weight_grams)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         );
         $stmt->execute([
             $b['category_id'] ?? null,
@@ -89,6 +89,7 @@ class ProductController
             $b['badge_tag'] ?? 'None',
             $b['rating'] ?? 4.8,
             $b['reviews_count'] ?? 0,
+            $b['weight_grams'] ?? 150,
         ]);
         Response::ok(['id' => (int) $pdo->lastInsertId()]);
     }
@@ -100,7 +101,7 @@ class ProductController
         $b = $this->body();
         $pdo = Database::conn();
         $stmt = $pdo->prepare(
-            "UPDATE products SET category_id=?, name=?, description=?, color=?, color_label=?, color_hex=?, size=?, sizes=?, price=?, bulk_price=?, image_url=?, gallery=?, badge_tag=?, rating=?, reviews_count=? WHERE id=?"
+            "UPDATE products SET category_id=?, name=?, description=?, color=?, color_label=?, color_hex=?, size=?, sizes=?, price=?, bulk_price=?, image_url=?, gallery=?, badge_tag=?, rating=?, reviews_count=?, weight_grams=? WHERE id=?"
         );
         $stmt->execute([
             $b['category_id'] ?? null,
@@ -118,6 +119,7 @@ class ProductController
             $b['badge_tag'] ?? 'None',
             $b['rating'] ?? 4.8,
             $b['reviews_count'] ?? 0,
+            $b['weight_grams'] ?? 150,
             $id,
         ]);
         Response::ok();

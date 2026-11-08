@@ -4,6 +4,7 @@ namespace App\Controllers;
 use App\Database;
 use App\Response;
 use App\Middleware\Auth;
+use App\Services\DelhiveryService;
 
 class OrderController
 {
@@ -193,6 +194,73 @@ class OrderController
         $pdo->prepare("UPDATE orders SET status = 'Delivered' WHERE id = ?")->execute([$id]);
         $this->logStatus($pdo, (int) $id, 'Delivered');
         Response::ok();
+    }
+
+    /** PUT /api/admin/orders/{id}/ship-delhivery — real AWB creation + manifest via DelhiveryService */
+    public function shipDelhivery(string $id): void
+    {
+        Auth::requireAdmin();
+        if (($_ENV['DELHIVERY_ENABLED'] ?? 'false') !== 'true') {
+            Response::error('Delhivery shipping is currently turned off.', 503);
+        }
+        $pdo = Database::conn();
+
+        $stmt = $pdo->prepare("SELECT * FROM orders WHERE id = ?");
+        $stmt->execute([$id]);
+        $order = $stmt->fetch();
+        if (!$order) {
+            Response::error('Order not found.', 404);
+        }
+        if (!empty($order['delhivery_awb'])) {
+            Response::error('This order already has a Delhivery AWB.');
+        }
+
+        $itemStmt = $pdo->prepare(
+            "SELECT oi.product_id, oi.product_name, oi.qty, oi.unit_price, COALESCE(p.weight_grams, 150) AS weight_grams
+             FROM order_items oi LEFT JOIN products p ON p.id = oi.product_id WHERE oi.order_id = ?"
+        );
+        $itemStmt->execute([$id]);
+        $items = $itemStmt->fetchAll();
+
+        try {
+            $result = (new DelhiveryService())->createAndManifest($order, $items);
+        } catch (\Throwable $e) {
+            Response::error('Delhivery shipment failed: ' . $e->getMessage(), 502);
+        }
+
+        $pdo->prepare(
+            "UPDATE orders SET delhivery_sale_order_id = ?, delhivery_awb = ?, delhivery_status = ?, delhivery_synced_at = NOW(), status = IF(status = 'Placed', 'Confirmed', status) WHERE id = ?"
+        )->execute([$result['sale_order_id'], $result['awb'], $result['status'], $id]);
+
+        Response::ok(['awb' => $result['awb'], 'sale_order_id' => $result['sale_order_id'], 'status' => $result['status']]);
+    }
+
+    /** GET /api/admin/orders/{id}/delhivery-tracking — live transit history for the order's AWB */
+    public function trackDelhivery(string $id): void
+    {
+        Auth::requireAdmin();
+        if (($_ENV['DELHIVERY_ENABLED'] ?? 'false') !== 'true') {
+            Response::error('Delhivery shipping is currently turned off.', 503);
+        }
+        $pdo = Database::conn();
+
+        $stmt = $pdo->prepare("SELECT delhivery_awb FROM orders WHERE id = ?");
+        $stmt->execute([$id]);
+        $awb = $stmt->fetchColumn();
+        if (!$awb) {
+            Response::error('This order has not been shipped with Delhivery yet.');
+        }
+
+        try {
+            $tracking = (new DelhiveryService())->trackByAwb($awb);
+        } catch (\Throwable $e) {
+            Response::error('Could not fetch tracking: ' . $e->getMessage(), 502);
+        }
+
+        $pdo->prepare("UPDATE orders SET delhivery_status = ?, delhivery_synced_at = NOW() WHERE id = ?")
+            ->execute([$tracking['delivery_status'] ?? null, $id]);
+
+        Response::ok(['awb' => $awb, 'tracking' => $tracking]);
     }
 
     /** PUT /api/admin/orders/{id}/cancel */
