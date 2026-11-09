@@ -4,6 +4,7 @@ namespace App\Controllers;
 use App\Database;
 use App\Response;
 use App\Middleware\Auth;
+use App\Middleware\RateLimiter;
 
 class ReviewController
 {
@@ -67,6 +68,10 @@ class ReviewController
     public function store(): void
     {
         $userId = Auth::requireUser();
+        $rlKey = RateLimiter::clientKey('review-submit');
+        RateLimiter::check($rlKey, 10, 3600); // 10 reviews/hour/IP
+        RateLimiter::hit($rlKey);
+
         $b = $this->body();
         $rating = (int) ($b['rating'] ?? 0);
         if (empty($b['product_name']) || $rating < 1 || $rating > 5 || empty($b['review_text'])) {

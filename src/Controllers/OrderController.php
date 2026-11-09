@@ -4,6 +4,7 @@ namespace App\Controllers;
 use App\Database;
 use App\Response;
 use App\Middleware\Auth;
+use App\Middleware\RateLimiter;
 use App\Services\DelhiveryService;
 use App\Services\RazorpayService;
 
@@ -28,6 +29,67 @@ class OrderController
             ->execute([$orderId, $status]);
     }
 
+    /** Required-field + length checks matching the orders table's address_* VARCHAR widths. */
+    private function validateAddress(array $address): void
+    {
+        $fields = [
+            'name' => 120, 'phone' => 20, 'line' => 255, 'city' => 100, 'pin' => 10,
+        ];
+        foreach ($fields as $key => $maxLen) {
+            $value = trim((string) ($address[$key] ?? ''));
+            if ($value === '') {
+                throw new \RuntimeException('Please fill in all delivery address fields.');
+            }
+            if (mb_strlen($value) > $maxLen) {
+                throw new \RuntimeException("Delivery address field \"{$key}\" is too long.");
+            }
+        }
+    }
+
+    /**
+     * Re-prices a client-submitted cart against the database instead of
+     * trusting whatever price/name/image the request body carries — those
+     * are only ever display data from the browser, not something the
+     * server should take as the price to charge. Without this, a tampered
+     * request could pay ₹1 for an expensive product. Returns
+     * [items, total] with each item's price/name/image/qty replaced by the
+     * authoritative product row; throws on an empty cart, a missing
+     * product, a hidden product, or an invalid quantity.
+     */
+    private function pricedItems(array $rawItems): array
+    {
+        if (!$rawItems) {
+            throw new \RuntimeException('Your cart is empty.');
+        }
+        $pdo = Database::conn();
+        $stmt = $pdo->prepare("SELECT id, name, image_url, price FROM products WHERE id = ? AND is_hidden = 0");
+
+        $items = [];
+        $total = 0.0;
+        foreach ($rawItems as $raw) {
+            $productId = (int) ($raw['product_id'] ?? 0);
+            $qty = (int) ($raw['qty'] ?? 0);
+            if ($productId <= 0 || $qty < 1 || $qty > 500) {
+                throw new \RuntimeException('Invalid item in cart.');
+            }
+            $stmt->execute([$productId]);
+            $product = $stmt->fetch();
+            if (!$product) {
+                throw new \RuntimeException('One of the items in your cart is no longer available.');
+            }
+            $price = (float) $product['price'];
+            $items[] = [
+                'product_id' => (int) $product['id'],
+                'name' => $product['name'],
+                'image' => $product['image_url'],
+                'qty' => $qty,
+                'price' => $price,
+            ];
+            $total += $price * $qty;
+        }
+        return [$items, $total];
+    }
+
     /**
      * POST /api/payments/razorpay/order — creates the Razorpay order for the
      * cart total and persists the full pending order (items + address) in
@@ -41,16 +103,18 @@ class OrderController
     public function createRazorpayOrder(): void
     {
         $userId = Auth::requireUser();
-        $b = $this->body();
-        $items = $b['items'] ?? [];
-        $address = $b['address'] ?? [];
-        if (!$items) {
-            Response::error('Your cart is empty.');
-        }
+        $rlKey = RateLimiter::clientKey('razorpay-order');
+        RateLimiter::check($rlKey, 20, 600); // 20 payment attempts/10min/IP — blocks card-testing abuse
+        RateLimiter::hit($rlKey);
 
-        $total = 0;
-        foreach ($items as $it) {
-            $total += ($it['price'] * $it['qty']);
+        $b = $this->body();
+        $address = $b['address'] ?? [];
+
+        try {
+            [$items, $total] = $this->pricedItems($b['items'] ?? []);
+            $this->validateAddress($address);
+        } catch (\RuntimeException $e) {
+            Response::error($e->getMessage());
         }
 
         try {
@@ -75,6 +139,10 @@ class OrderController
     public function store(): void
     {
         $userId = Auth::requireUser();
+        $rlKey = RateLimiter::clientKey('order-place');
+        RateLimiter::check($rlKey, 20, 600); // 20 order placements/10min/IP
+        RateLimiter::hit($rlKey);
+
         $b = $this->body();
         $paymentMethod = $b['payment_method'] ?? 'COD';
 
@@ -97,14 +165,13 @@ class OrderController
             return;
         }
 
-        $items = $b['items'] ?? [];
         $address = $b['address'] ?? [];
-        if (!$items) {
-            Response::error('Your cart is empty.');
-        }
-        $total = 0;
-        foreach ($items as $it) {
-            $total += ($it['price'] * $it['qty']);
+
+        try {
+            [$items, $total] = $this->pricedItems($b['items'] ?? []);
+            $this->validateAddress($address);
+        } catch (\RuntimeException $e) {
+            Response::error($e->getMessage());
         }
 
         try {
@@ -236,6 +303,12 @@ class OrderController
      */
     public function webhook(): void
     {
+        // Generous IP-based cap — Razorpay's own retries won't come close
+        // to this, it just stops the endpoint being flooded by someone else.
+        $rlKey = RateLimiter::clientKey('razorpay-webhook');
+        RateLimiter::check($rlKey, 120, 60);
+        RateLimiter::hit($rlKey);
+
         $rawBody = file_get_contents('php://input');
         $signature = $_SERVER['HTTP_X_RAZORPAY_SIGNATURE'] ?? '';
 
