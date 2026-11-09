@@ -32,6 +32,7 @@ class RateLimiter
         }
 
         if ($row['attempts'] >= $maxAttempts) {
+            SecurityLog::record('rate_limited', null, null, $key);
             Response::error('Too many attempts. Please wait a few minutes and try again.', 429);
         }
     }

@@ -28,12 +28,22 @@ class OrderController
             ->execute([$orderId, $status]);
     }
 
-    /** POST /api/payments/razorpay/order — creates the Razorpay order for the cart total and remembers it server-side for verification at checkout */
+    /**
+     * POST /api/payments/razorpay/order — creates the Razorpay order for the
+     * cart total and persists the full pending order (items + address) in
+     * `pending_razorpay_orders`, keyed by the Razorpay order id. This is the
+     * one source of truth both the client's post-payment callback AND the
+     * webhook use to actually create the order — neither has to be trusted
+     * to resend the cart/address correctly, and the webhook has no session
+     * to read from anyway (it's a server-to-server call from Razorpay, not
+     * a browser request).
+     */
     public function createRazorpayOrder(): void
     {
         $userId = Auth::requireUser();
         $b = $this->body();
         $items = $b['items'] ?? [];
+        $address = $b['address'] ?? [];
         if (!$items) {
             Response::error('Your cart is empty.');
         }
@@ -49,14 +59,10 @@ class OrderController
             Response::error('Could not start payment. Please try again.', 502);
         }
 
-        // Remembered here (not trusted from the client) so store() can cross-check
-        // the signed amount actually matches this cart before creating the order.
-        Auth::start();
-        $_SESSION['pending_razorpay'] = [
-            'order_id' => $order['id'],
-            'amount' => $total,
-            'user_id' => $userId,
-        ];
+        $pdo = Database::conn();
+        $pdo->prepare(
+            "INSERT INTO pending_razorpay_orders (razorpay_order_id, user_id, amount, items_json, address_json) VALUES (?, ?, ?, ?, ?)"
+        )->execute([$order['id'], $userId, $total, json_encode($items), json_encode($address)]);
 
         Response::ok([
             'order_id' => $order['id'],
@@ -65,26 +71,12 @@ class OrderController
         ]);
     }
 
-    /** POST /api/orders — place an order from the cart payload the client sends */
+    /** POST /api/orders — place a COD order directly, or finalize a Razorpay order after payment succeeds */
     public function store(): void
     {
         $userId = Auth::requireUser();
         $b = $this->body();
-        $items = $b['items'] ?? [];
-        $address = $b['address'] ?? [];
         $paymentMethod = $b['payment_method'] ?? 'COD';
-
-        if (!$items) {
-            Response::error('Your cart is empty.');
-        }
-
-        $total = 0;
-        foreach ($items as $it) {
-            $total += ($it['price'] * $it['qty']);
-        }
-
-        $razorpayOrderId = null;
-        $razorpayPaymentId = null;
 
         if ($paymentMethod === 'Razorpay') {
             $rOrderId = $b['razorpay_order_id'] ?? '';
@@ -93,28 +85,112 @@ class OrderController
             if (!$rOrderId || !$rPaymentId || !$rSignature) {
                 Response::error('Payment was not completed.');
             }
-
-            Auth::start();
-            $pending = $_SESSION['pending_razorpay'] ?? null;
-            if (
-                !$pending || $pending['order_id'] !== $rOrderId || $pending['user_id'] !== $userId
-                || abs($pending['amount'] - $total) > 0.01
-            ) {
-                Response::error('This payment does not match your cart. Please try checking out again.');
-            }
-
             if (!(new RazorpayService())->verifyPayment($rOrderId, $rPaymentId, $rSignature)) {
                 Response::error('Payment verification failed.');
             }
 
-            unset($_SESSION['pending_razorpay']);
-            $razorpayOrderId = $rOrderId;
-            $razorpayPaymentId = $rPaymentId;
+            $result = $this->finalizeRazorpayOrder($rOrderId, $rPaymentId, $userId);
+            if (!$result) {
+                Response::error('This payment does not match your cart, or was already processed.');
+            }
+            Response::ok($result);
+            return;
         }
 
+        $items = $b['items'] ?? [];
+        $address = $b['address'] ?? [];
+        if (!$items) {
+            Response::error('Your cart is empty.');
+        }
+        $total = 0;
+        foreach ($items as $it) {
+            $total += ($it['price'] * $it['qty']);
+        }
+
+        try {
+            $result = $this->createOrderRow($userId, $items, $address, $total, 'COD', null, null);
+            Response::ok($result);
+        } catch (\Throwable $e) {
+            Response::error('Could not place the order. Please try again.', 500);
+        }
+    }
+
+    /**
+     * Creates the real order from whatever was stashed in
+     * pending_razorpay_orders for this Razorpay order id — the one place
+     * both store() (client callback) and webhook() (Razorpay's server
+     * calling us directly) funnel through, so an order is created exactly
+     * once no matter which arrives first, or if only one ever arrives.
+     *
+     * Returns null if there's nothing to do: either this payment doesn't
+     * belong to the given user (store() path only — $userId is null from
+     * the webhook, which skips that check), or it was already finalized by
+     * the other path, in which case the already-existing order is returned
+     * instead of creating a duplicate.
+     */
+    private function finalizeRazorpayOrder(string $razorpayOrderId, string $razorpayPaymentId, ?int $userId): ?array
+    {
+        $pdo = Database::conn();
+
+        $stmt = $pdo->prepare("SELECT * FROM pending_razorpay_orders WHERE razorpay_order_id = ?");
+        $stmt->execute([$razorpayOrderId]);
+        $pending = $stmt->fetch();
+
+        if (!$pending) {
+            // Either never existed, or already claimed by the other path —
+            // if an order already exists for this payment, this is just a
+            // second, redundant confirmation (webhook arriving after the
+            // client already finished, or vice versa). Return it as success
+            // rather than erroring, so Razorpay's webhook retry logic and
+            // the client don't see a false failure.
+            $existing = $pdo->prepare("SELECT id, order_code FROM orders WHERE razorpay_order_id = ?");
+            $existing->execute([$razorpayOrderId]);
+            $order = $existing->fetch();
+            return $order ? ['order_id' => $order['id'], 'order_code' => $order['order_code']] : null;
+        }
+
+        if ($userId !== null && (int) $pending['user_id'] !== $userId) {
+            return null; // doesn't belong to the caller
+        }
+
+        // Claim it: delete first. If this fails to find a row (deleted by a
+        // concurrent request in the moment between our SELECT and here),
+        // we've lost the race — fall back to the "already exists?" check.
+        $claim = $pdo->prepare("DELETE FROM pending_razorpay_orders WHERE razorpay_order_id = ?");
+        $claim->execute([$razorpayOrderId]);
+        if ($claim->rowCount() === 0) {
+            $existing = $pdo->prepare("SELECT id, order_code FROM orders WHERE razorpay_order_id = ?");
+            $existing->execute([$razorpayOrderId]);
+            $order = $existing->fetch();
+            return $order ? ['order_id' => $order['id'], 'order_code' => $order['order_code']] : null;
+        }
+
+        $items = json_decode($pending['items_json'], true) ?? [];
+        $address = json_decode($pending['address_json'], true) ?? [];
+
+        try {
+            return $this->createOrderRow(
+                (int) $pending['user_id'], $items, $address, (float) $pending['amount'],
+                'Razorpay', $razorpayOrderId, $razorpayPaymentId
+            );
+        } catch (\Throwable $e) {
+            // orders.razorpay_order_id is UNIQUE — if a concurrent request
+            // won this exact race, this insert fails here instead; treat it
+            // the same way, as an already-finalized success.
+            $existing = $pdo->prepare("SELECT id, order_code FROM orders WHERE razorpay_order_id = ?");
+            $existing->execute([$razorpayOrderId]);
+            $order = $existing->fetch();
+            return $order ? ['order_id' => $order['id'], 'order_code' => $order['order_code']] : null;
+        }
+    }
+
+    /** Shared by the COD path and both Razorpay finalization paths — inserts the order + its items + 'Placed' history in one transaction. */
+    private function createOrderRow(
+        int $userId, array $items, array $address, float $total,
+        string $paymentMethod, ?string $razorpayOrderId, ?string $razorpayPaymentId
+    ): array {
         $pdo = Database::conn();
         $pdo->beginTransaction();
-
         try {
             $stmt = $pdo->prepare(
                 "INSERT INTO orders (order_code, user_id, total_amount, payment_method, razorpay_order_id, razorpay_payment_id, address_name, address_phone, address_line, address_city, address_pin)
@@ -142,11 +218,50 @@ class OrderController
             $this->logStatus($pdo, $orderId, 'Placed');
             $pdo->commit();
 
-            Response::ok(['order_id' => $orderId, 'order_code' => $code]);
+            return ['order_id' => $orderId, 'order_code' => $code];
         } catch (\Throwable $e) {
             $pdo->rollBack();
-            Response::error('Could not place the order. Please try again.', 500);
+            throw $e;
         }
+    }
+
+    /**
+     * POST /api/webhooks/razorpay — Razorpay calls this directly (not the
+     * browser), so there's no session/CSRF here; trust is established
+     * purely by verifying the request's HMAC signature against the webhook
+     * secret instead (see RazorpayService::verifyWebhookSignature). This
+     * closes the gap where a customer's browser crashes/closes right after
+     * paying but before our own client-side callback can run — Razorpay
+     * still tells us the payment succeeded, independently of the browser.
+     */
+    public function webhook(): void
+    {
+        $rawBody = file_get_contents('php://input');
+        $signature = $_SERVER['HTTP_X_RAZORPAY_SIGNATURE'] ?? '';
+
+        if (!$signature || !RazorpayService::verifyWebhookSignature($rawBody, $signature)) {
+            Response::error('Invalid signature.', 400);
+        }
+
+        $payload = json_decode($rawBody, true) ?? [];
+        $event = $payload['event'] ?? '';
+
+        // payment.captured is the reliable "money has actually arrived"
+        // signal; order.paid fires around the same time but payment.captured
+        // is what Razorpay's own docs recommend keying off for this.
+        if ($event === 'payment.captured') {
+            $payment = $payload['payload']['payment']['entity'] ?? [];
+            $razorpayOrderId = $payment['order_id'] ?? '';
+            $razorpayPaymentId = $payment['id'] ?? '';
+            if ($razorpayOrderId && $razorpayPaymentId) {
+                $this->finalizeRazorpayOrder($razorpayOrderId, $razorpayPaymentId, null);
+            }
+        }
+
+        // Always 200 on a verified request — Razorpay retries non-2xx
+        // responses, which would just repeat the same (already-idempotent)
+        // work for no benefit.
+        Response::ok();
     }
 
     /** GET /api/orders — the logged-in customer's own orders */

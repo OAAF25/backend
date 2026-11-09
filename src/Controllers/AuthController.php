@@ -6,6 +6,7 @@ use App\Response;
 use App\Middleware\Auth;
 use App\Middleware\Csrf;
 use App\Middleware\RateLimiter;
+use App\Middleware\SecurityLog;
 
 class AuthController
 {
@@ -75,10 +76,12 @@ class AuthController
 
         if (!$user || !$valid) {
             RateLimiter::hit($ipKey);
+            SecurityLog::record('login_failed', null, $email);
             Response::error('Incorrect email or password.', 401);
         }
 
         RateLimiter::reset($ipKey);
+        SecurityLog::record('login_success', (int) $user['id'], $email);
 
         // Transparently upgrade old bcrypt hashes to Argon2id on next
         // successful login — no forced password reset needed.

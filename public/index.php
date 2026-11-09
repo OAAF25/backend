@@ -17,6 +17,18 @@ if (($_ENV['APP_ENV'] ?? 'local') !== 'local') {
     ini_set('display_errors', '0');
     ini_set('log_errors', '1');
     error_reporting(E_ALL);
+
+    // Force HTTPS in production. Checks both the direct connection and the
+    // X-Forwarded-Proto header, since most real hosts put this app behind
+    // a reverse proxy/load balancer that terminates TLS before PHP ever
+    // sees the request — $_SERVER['HTTPS'] alone would be wrong there.
+    $isHttps = ($_SERVER['HTTPS'] ?? '') === 'on'
+        || ($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https';
+    if (!$isHttps) {
+        $host = $_SERVER['HTTP_HOST'] ?? '';
+        header("Location: https://{$host}{$_SERVER['REQUEST_URI']}", true, 301);
+        exit;
+    }
 }
 
 use App\Router;
@@ -26,6 +38,7 @@ use App\Controllers\ContentController;
 use App\Controllers\OrderController;
 use App\Controllers\ReviewController;
 use App\Controllers\UploadController;
+use App\Controllers\SecurityController;
 use App\Middleware\Csrf;
 
 $allowedOrigin = $_ENV['FRONTEND_URL'] ?? 'http://localhost:5173';
@@ -52,8 +65,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
 
 // Every state-changing request must carry this session's CSRF token (see
 // Middleware\Csrf) — checked once here instead of per-controller so no
-// route can accidentally be left unprotected.
-if (in_array($_SERVER['REQUEST_METHOD'], ['POST', 'PUT', 'DELETE', 'PATCH'], true)) {
+// route can accidentally be left unprotected. The one deliberate
+// exception is the Razorpay webhook: it's Razorpay's own servers calling
+// us directly, not a browser, so there's no session or CSRF token to send
+// in the first place — that endpoint verifies trust its own way, via the
+// request's HMAC signature instead (see OrderController::webhook()).
+$path = strtok($_SERVER['REQUEST_URI'], '?');
+$isWebhook = str_ends_with($path, '/api/webhooks/razorpay');
+if (!$isWebhook && in_array($_SERVER['REQUEST_METHOD'], ['POST', 'PUT', 'DELETE', 'PATCH'], true)) {
     Csrf::verify();
 }
 
@@ -73,6 +92,9 @@ $router->get('/api/content/{section}', [ContentController::class, 'index']);
 $router->get('/api/featured', [ContentController::class, 'featuredIndex']);
 $router->get('/api/reviews', [ReviewController::class, 'index']);
 $router->post('/api/reviews', [ReviewController::class, 'store']);
+
+// Razorpay webhook — server-to-server, verified via signature, not session/CSRF
+$router->post('/api/webhooks/razorpay', [OrderController::class, 'webhook']);
 
 // Customer orders
 $router->post('/api/payments/razorpay/order', [OrderController::class, 'createRazorpayOrder']);
@@ -109,6 +131,9 @@ $router->put('/api/admin/orders/{id}/restore', [OrderController::class, 'restore
 $router->put('/api/admin/orders/{id}/ship-delhivery', [OrderController::class, 'shipDelhivery']);
 $router->get('/api/admin/orders/{id}/delhivery-tracking', [OrderController::class, 'trackDelhivery']);
 $router->get('/api/admin/sales', [OrderController::class, 'salesStats']);
+
+// Admin: security event log
+$router->get('/api/admin/security-events', [SecurityController::class, 'index']);
 
 // Admin: reviews
 $router->get('/api/admin/reviews', [ReviewController::class, 'adminIndex']);

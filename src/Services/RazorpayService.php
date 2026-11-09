@@ -56,4 +56,20 @@ class RazorpayService
         $refund = $this->api->payment->fetch($paymentId)->refund([]);
         return ['id' => $refund['id'], 'status' => $refund['status'] ?? 'processed'];
     }
+
+    /**
+     * Verifies a webhook request actually came from Razorpay — HMAC-SHA256
+     * of the *raw* request body against the webhook secret (a separate
+     * secret from the API key, generated when the webhook is set up in the
+     * Razorpay dashboard), compared to the X-Razorpay-Signature header.
+     */
+    public static function verifyWebhookSignature(string $rawBody, string $signature): bool
+    {
+        $secret = $_ENV['RAZORPAY_WEBHOOK_SECRET'] ?? '';
+        if (!$secret) {
+            return false;
+        }
+        $expected = hash_hmac('sha256', $rawBody, $secret);
+        return hash_equals($expected, $signature);
+    }
 }
