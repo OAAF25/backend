@@ -5,6 +5,7 @@ use App\Database;
 use App\Response;
 use App\Middleware\Auth;
 use App\Middleware\Csrf;
+use App\Middleware\RateLimiter;
 
 class AuthController
 {
@@ -22,14 +23,16 @@ class AuthController
     /** POST /api/auth/signup */
     public function signup(): void
     {
+        RateLimiter::check(RateLimiter::clientKey('signup'), 5, 3600); // 5 signups/hour/IP
+
         $b = $this->body();
         $name = trim($b['name'] ?? '');
         $email = trim($b['email'] ?? '');
         $phone = trim($b['phone'] ?? '');
         $password = $b['password'] ?? '';
 
-        if (!$name || !$email || strlen($password) < 4) {
-            Response::error('Please fill in name, email and a password of at least 4 characters.');
+        if (!$name || !$email || !filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($password) < 8) {
+            Response::error('Please fill in your name, a valid email, and a password of at least 8 characters.');
         }
 
         $pdo = Database::conn();
@@ -39,7 +42,9 @@ class AuthController
             Response::error('An account with that email already exists.');
         }
 
-        $hash = password_hash($password, PASSWORD_DEFAULT);
+        RateLimiter::hit(RateLimiter::clientKey('signup'));
+
+        $hash = password_hash($password, PASSWORD_ARGON2ID);
         $stmt = $pdo->prepare("INSERT INTO users (name, email, phone, password_hash) VALUES (?, ?, ?, ?)");
         $stmt->execute([$name, $email, $phone, $hash]);
 
@@ -49,6 +54,9 @@ class AuthController
     /** POST /api/auth/login */
     public function login(): void
     {
+        $ipKey = RateLimiter::clientKey('login');
+        RateLimiter::check($ipKey, 10, 300); // 10 attempts/5min/IP
+
         $b = $this->body();
         $email = trim($b['email'] ?? '');
         $password = $b['password'] ?? '';
@@ -58,11 +66,32 @@ class AuthController
         $stmt->execute([$email]);
         $user = $stmt->fetch();
 
-        if (!$user || !password_verify($password, $user['password_hash'])) {
+        // Always run password_verify — even against a dummy hash when no
+        // such user exists — so a failed login takes the same amount of
+        // time either way. Without this, response timing alone could be
+        // used to find out which emails have accounts.
+        $hashToCheck = $user['password_hash'] ?? '$argon2id$v=19$m=65536,t=4,p=1$ZHVtbXlzYWx0ZHVtbXk$ZHVtbXloYXNoZm9ydGltaW5nb25seQ';
+        $valid = password_verify($password, $hashToCheck);
+
+        if (!$user || !$valid) {
+            RateLimiter::hit($ipKey);
             Response::error('Incorrect email or password.', 401);
         }
 
+        RateLimiter::reset($ipKey);
+
+        // Transparently upgrade old bcrypt hashes to Argon2id on next
+        // successful login — no forced password reset needed.
+        if (password_needs_rehash($user['password_hash'], PASSWORD_ARGON2ID)) {
+            $newHash = password_hash($password, PASSWORD_ARGON2ID);
+            $pdo->prepare("UPDATE users SET password_hash = ? WHERE id = ?")->execute([$newHash, $user['id']]);
+        }
+
         Auth::start();
+        // Regenerate the session ID on login — prevents session fixation
+        // (an attacker who planted a session ID before login can't ride
+        // along as the now-authenticated session).
+        session_regenerate_id(true);
         $_SESSION['user_id'] = (int) $user['id'];
 
         Response::ok(['user' => [
@@ -74,7 +103,8 @@ class AuthController
     public function logout(): void
     {
         Auth::start();
-        unset($_SESSION['user_id']);
+        $_SESSION = [];
+        session_destroy();
         Response::ok();
     }
 

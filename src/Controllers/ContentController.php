@@ -20,6 +20,20 @@ class ContentController
         'instagram_reels' => 'instagram_reels',
     ];
 
+    // Every column `store`/`update` are allowed to write, per section —
+    // `store`/`update` used to build column names straight from whatever
+    // keys the request body happened to have, with no check at all. That's
+    // both unsafe (unvalidated identifiers reaching raw SQL) and lets a
+    // request write to columns it has no business touching (e.g. `id`).
+    // `id` is deliberately excluded everywhere: it must never be settable
+    // from the body.
+    private const WRITABLE_COLUMNS = [
+        'categories' => ['slug', 'title', 'subtitle', 'image_url', 'link', 'priority', 'is_enabled'],
+        'gallery' => ['image_url', 'title', 'subtitle', 'priority', 'is_enabled'],
+        'testimonials' => ['customer_name', 'initials', 'rating', 'product_name', 'review_text', 'priority', 'is_enabled'],
+        'instagram_reels' => ['reel_id', 'caption', 'priority', 'is_enabled'],
+    ];
+
     private function table(string $section): string
     {
         if (!isset(self::TABLES[$section])) {
@@ -31,6 +45,13 @@ class ContentController
     private function body(): array
     {
         return json_decode(file_get_contents('php://input'), true) ?? [];
+    }
+
+    /** Drops any key not on that section's whitelist before it ever reaches SQL. */
+    private function filterWritable(string $section, array $b): array
+    {
+        $allowed = self::WRITABLE_COLUMNS[$section] ?? [];
+        return array_intersect_key($b, array_flip($allowed));
     }
 
     /** GET /api/content/{section} — public, enabled items only, in priority order */
@@ -57,7 +78,10 @@ class ContentController
     {
         Auth::requireAdmin();
         $table = $this->table($section);
-        $b = $this->body();
+        $b = $this->filterWritable($section, $this->body());
+        if (!$b) {
+            Response::error('No valid fields to save.');
+        }
         $pdo = Database::conn();
 
         $columns = array_keys($b);
@@ -74,7 +98,10 @@ class ContentController
     {
         Auth::requireAdmin();
         $table = $this->table($section);
-        $b = $this->body();
+        $b = $this->filterWritable($section, $this->body());
+        if (!$b) {
+            Response::error('No valid fields to save.');
+        }
         $pdo = Database::conn();
 
         $set = implode(',', array_map(fn($c) => "{$c} = ?", array_keys($b)));

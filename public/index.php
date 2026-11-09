@@ -9,6 +9,16 @@ require __DIR__ . '/../vendor/autoload.php';
 $dotenv = Dotenv\Dotenv::createImmutable(__DIR__ . '/..');
 $dotenv->load();
 
+// Outside local dev, never let PHP echo errors/stack traces into the HTTP
+// response — that leaks file paths and internals to anyone who triggers
+// one. Errors still get logged server-side either way. Local dev keeps
+// on-screen errors since that's genuinely useful while building.
+if (($_ENV['APP_ENV'] ?? 'local') !== 'local') {
+    ini_set('display_errors', '0');
+    ini_set('log_errors', '1');
+    error_reporting(E_ALL);
+}
+
 use App\Router;
 use App\Controllers\AuthController;
 use App\Controllers\ProductController;
@@ -23,6 +33,17 @@ header("Access-Control-Allow-Origin: {$allowedOrigin}");
 header('Access-Control-Allow-Credentials: true');
 header('Access-Control-Allow-Headers: Content-Type, X-CSRF-Token');
 header('Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS');
+
+// Baseline security headers on every response.
+header('X-Content-Type-Options: nosniff');
+header('X-Frame-Options: DENY');
+header('Referrer-Policy: strict-origin-when-cross-origin');
+header("Content-Security-Policy: default-src 'none'");
+if (($_ENV['APP_ENV'] ?? 'local') !== 'local') {
+    // Only meaningful (and only sent) once this is actually served over
+    // HTTPS — browsers ignore it on plain HTTP, which local dev always is.
+    header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
+}
 
 if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
     http_response_code(204);

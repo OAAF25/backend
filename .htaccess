@@ -1,0 +1,15 @@
+# Blocks ALL direct web access to this project folder and everything in
+# it (.env, .git, src/, database/, composer.json, vendor/, storage/) —
+# only public/ should ever be reachable, and its own .htaccess re-grants
+# access for that one subtree. This is a safety net for a setup where
+# Apache's document root is the parent htdocs/ folder rather than
+# public/ directly; the correct fix for a real deployment is to point
+# the web server's document root AT public/ so nothing outside it is
+# even on a URL path to begin with.
+<IfModule mod_authz_core.c>
+    Require all denied
+</IfModule>
+<IfModule !mod_authz_core.c>
+    Order deny,allow
+    Deny from all
+</IfModule>

@@ -7,9 +7,19 @@ use App\Middleware\Auth;
 
 class ReviewController
 {
+    // Same reasoning as ContentController::WRITABLE_COLUMNS — update() used
+    // to build the SET clause from whatever keys the request body had, with
+    // no whitelist at all.
+    private const WRITABLE_COLUMNS = ['product_name', 'name', 'rating', 'review_text', 'is_enabled'];
+
     private function body(): array
     {
         return json_decode(file_get_contents('php://input'), true) ?? [];
+    }
+
+    private function filterWritable(array $b): array
+    {
+        return array_intersect_key($b, array_flip(self::WRITABLE_COLUMNS));
     }
 
     /** GET /api/reviews — public, enabled reviews only, newest first (shown on reviews.html) */
@@ -33,7 +43,10 @@ class ReviewController
     public function update(string $id): void
     {
         Auth::requireAdmin();
-        $b = $this->body();
+        $b = $this->filterWritable($this->body());
+        if (!$b) {
+            Response::error('No valid fields to save.');
+        }
         $pdo = Database::conn();
         $set = implode(',', array_map(fn($c) => "{$c} = ?", array_keys($b)));
         $stmt = $pdo->prepare("UPDATE reviews SET {$set} WHERE id = ?");
@@ -55,8 +68,12 @@ class ReviewController
     {
         $userId = Auth::requireUser();
         $b = $this->body();
-        if (empty($b['product_name']) || empty($b['rating']) || empty($b['review_text'])) {
-            Response::error('Please fill in product, rating and review text.');
+        $rating = (int) ($b['rating'] ?? 0);
+        if (empty($b['product_name']) || $rating < 1 || $rating > 5 || empty($b['review_text'])) {
+            Response::error('Please fill in product, a rating from 1 to 5, and review text.');
+        }
+        if (strlen($b['review_text']) > 2000) {
+            Response::error('Review text is too long (max 2000 characters).');
         }
 
         $pdo = Database::conn();
@@ -66,7 +83,7 @@ class ReviewController
         );
         $stmt->execute([
             $userId, $b['product_id'] ?? null, $b['product_name'], $b['name'] ?? 'Customer',
-            $b['rating'], $b['review_text'],
+            $rating, $b['review_text'],
         ]);
         Response::ok(['id' => (int) $pdo->lastInsertId()]);
     }
@@ -76,11 +93,12 @@ class ReviewController
     {
         Auth::requireAdmin();
         $b = $this->body();
+        $rating = max(1, min(5, (int) ($b['rating'] ?? 5)));
         $pdo = Database::conn();
         $stmt = $pdo->prepare(
             "INSERT INTO reviews (product_name, name, rating, review_text, is_verified) VALUES (?, ?, ?, ?, 1)"
         );
-        $stmt->execute([$b['product_name'] ?? '', $b['name'] ?? '', $b['rating'] ?? 5, $b['review_text'] ?? '']);
+        $stmt->execute([$b['product_name'] ?? '', $b['name'] ?? '', $rating, $b['review_text'] ?? '']);
         Response::ok(['id' => (int) $pdo->lastInsertId()]);
     }
 }

@@ -1,0 +1,7 @@
+CREATE TABLE IF NOT EXISTS rate_limits (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  bucket_key VARCHAR(191) NOT NULL,
+  attempts INT NOT NULL DEFAULT 0,
+  window_start DATETIME NOT NULL,
+  UNIQUE KEY uniq_bucket (bucket_key)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
