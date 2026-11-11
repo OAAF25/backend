@@ -45,6 +45,7 @@ use App\Controllers\OrderController;
 use App\Controllers\ReviewController;
 use App\Controllers\UploadController;
 use App\Controllers\SecurityController;
+use App\Controllers\ReturnController;
 use App\Middleware\Csrf;
 
 $allowedOrigin = $_ENV['FRONTEND_URL'] ?? 'http://localhost:5173';
@@ -108,6 +109,9 @@ $router->post('/api/orders', [OrderController::class, 'store']);
 $router->get('/api/orders', [OrderController::class, 'myOrders']);
 $router->get('/api/orders/{id}', [OrderController::class, 'myOrder']);
 $router->put('/api/orders/{id}/cancel', [OrderController::class, 'myCancel']);
+$router->post('/api/orders/{code}/returns', [ReturnController::class, 'store']);
+$router->get('/api/orders/{code}/returns', [ReturnController::class, 'myList']);
+$router->post('/api/uploads/return-photo', [UploadController::class, 'customerStore']);
 
 // Admin: products
 $router->get('/api/admin/products', [ProductController::class, 'adminIndex']);
@@ -140,6 +144,10 @@ $router->get('/api/admin/sales', [OrderController::class, 'salesStats']);
 
 // Admin: security event log
 $router->get('/api/admin/security-events', [SecurityController::class, 'index']);
+
+// Admin: returns/exchanges
+$router->get('/api/admin/returns', [ReturnController::class, 'adminIndex']);
+$router->put('/api/admin/returns/{id}', [ReturnController::class, 'adminUpdate']);
 
 // Admin: reviews
 $router->get('/api/admin/reviews', [ReviewController::class, 'adminIndex']);

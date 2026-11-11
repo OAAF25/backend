@@ -50,10 +50,16 @@ class RazorpayService
         }
     }
 
-    /** Refunds a captured payment in full and returns the refund's id + status. */
-    public function refundPayment(string $paymentId): array
+    /**
+     * Refunds a captured payment and returns the refund's id + status.
+     * Pass $amount (in rupees) for a partial refund — e.g. refunding just
+     * one returned item out of a multi-item order; omit it to refund the
+     * full payment, as order cancellation already relied on.
+     */
+    public function refundPayment(string $paymentId, ?float $amount = null): array
     {
-        $refund = $this->api->payment->fetch($paymentId)->refund([]);
+        $params = $amount !== null ? ['amount' => (int) round($amount * 100)] : [];
+        $refund = $this->api->payment->fetch($paymentId)->refund($params);
         return ['id' => $refund['id'], 'status' => $refund['status'] ?? 'processed'];
     }
 

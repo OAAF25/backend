@@ -1,0 +1,20 @@
+CREATE TABLE IF NOT EXISTS return_requests (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  order_id INT NOT NULL,
+  order_item_id INT NOT NULL,
+  user_id INT NOT NULL,
+  type ENUM('Return','Exchange') NOT NULL,
+  reason ENUM('Damaged','Defective','Incorrect Item','Other') NOT NULL,
+  description TEXT NOT NULL,
+  photos JSON NULL,
+  requested_size VARCHAR(60) NULL,
+  requested_note VARCHAR(255) NULL,
+  status ENUM('Requested','Approved','Rejected','Processing','Completed') NOT NULL DEFAULT 'Requested',
+  admin_notes TEXT NULL,
+  refund_status ENUM('Not Applicable','Pending','Processed','Failed') NOT NULL DEFAULT 'Not Applicable',
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  CONSTRAINT fk_return_order FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE CASCADE,
+  CONSTRAINT fk_return_item FOREIGN KEY (order_item_id) REFERENCES order_items(id) ON DELETE CASCADE,
+  CONSTRAINT fk_return_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
