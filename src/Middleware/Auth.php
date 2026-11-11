@@ -14,14 +14,18 @@ class Auth
     public static function start(): void
     {
         if (session_status() === PHP_SESSION_NONE) {
-            // The React app runs on a different port in dev, so the session
-            // cookie needs SameSite=None (and Secure, in production over HTTPS)
-            // or the browser won't send it back on cross-origin API calls.
+            // SameSite=None is only valid (browsers silently drop the
+            // cookie otherwise) when paired with Secure — i.e. real HTTPS
+            // production, where frontend and backend are genuinely
+            // different domains. Locally both sides are "localhost" (just
+            // different ports), which browsers treat as the same site, so
+            // Lax works fine there without needing HTTPS.
+            $isProd = ($_ENV['APP_ENV'] ?? 'local') !== 'local';
             session_set_cookie_params([
                 'lifetime' => 0,
                 'path' => '/',
-                'samesite' => 'None',
-                'secure' => ($_ENV['APP_ENV'] ?? 'local') !== 'local',
+                'samesite' => $isProd ? 'None' : 'Lax',
+                'secure' => $isProd,
                 'httponly' => true,
             ]);
             session_start();

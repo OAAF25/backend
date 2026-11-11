@@ -4,9 +4,15 @@
  * which loads env/config, sets CORS for the React dev server, and
  * hands off to the Router.
  */
-require __DIR__ . '/../vendor/autoload.php';
+// Locally (XAMPP), vendor/.env sit one level above public/. On hosts that
+// only expose a single web root (no folder above it to place them in —
+// e.g. InfinityFree), they sit right next to this file instead. Support
+// both without needing two different codebases.
+$root = file_exists(__DIR__ . '/../vendor/autoload.php') ? __DIR__ . '/..' : __DIR__;
 
-$dotenv = Dotenv\Dotenv::createImmutable(__DIR__ . '/..');
+require $root . '/vendor/autoload.php';
+
+$dotenv = Dotenv\Dotenv::createImmutable($root);
 $dotenv->load();
 
 // Outside local dev, never let PHP echo errors/stack traces into the HTTP
