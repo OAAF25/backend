@@ -4,13 +4,21 @@ namespace App\Services;
 use RuntimeException;
 
 /**
- * Talks to Delhivery's "DelhiveryOne" platform through its MCP server
- * (mcp-client.delhivery.com) — the only integration surface the client's
- * credentials actually grant access to (no classic REST API token was
- * issued). Auth is OAuth2 client-credentials against a Keycloak realm;
- * every business call is then a JSON-RPC `tools/call` over that same
- * MCP endpoint, discovered and verified against the live server rather
- * than guessed (see tools/list output captured during integration).
+ * Talks to Delhivery through two separate, unrelated integrations:
+ *
+ * 1. The "DelhiveryOne" MCP server (mcp-client.delhivery.com) — OAuth2
+ *    client-credentials auth, JSON-RPC `tools/call`. Used for forward
+ *    order creation/manifest/tracking. Confirmed (via Delhivery's own
+ *    MCP docs) to NOT support reverse pickup creation at all, at any
+ *    point — that's handled by integration #2 instead.
+ *
+ * 2. Delhivery's older "classic" REST API (track.delhivery.com) — static
+ *    `Authorization: Token <...>` auth, confirmed against their official
+ *    "RVP QC 3.0" API docs. Used ONLY for reverse pickup creation, which
+ *    goes through the same /api/cmu/create.json endpoint as a forward
+ *    order, just with payment_mode="Pickup" and the address roles
+ *    reversed (the main address is the customer's, picked up FROM;
+ *    return_* is this account's own warehouse, picked up TO).
  */
 class DelhiveryService
 {
@@ -201,5 +209,115 @@ class DelhiveryService
     public function trackByAwb(string $awb): array
     {
         return $this->callTool('get-awb-transit-history', ['awb_number' => $awb]);
+    }
+
+    /** Standard Indian state/UT codes — Delhivery's pincode API only returns the code (e.g. "DL"), not the full name the classic order API expects. */
+    private const STATE_NAMES = [
+        'AN' => 'Andaman and Nicobar Islands', 'AP' => 'Andhra Pradesh', 'AR' => 'Arunachal Pradesh',
+        'AS' => 'Assam', 'BR' => 'Bihar', 'CH' => 'Chandigarh', 'CT' => 'Chhattisgarh',
+        'DN' => 'Dadra and Nagar Haveli and Daman and Diu', 'DL' => 'Delhi', 'GA' => 'Goa',
+        'GJ' => 'Gujarat', 'HR' => 'Haryana', 'HP' => 'Himachal Pradesh', 'JK' => 'Jammu and Kashmir',
+        'JH' => 'Jharkhand', 'KA' => 'Karnataka', 'KL' => 'Kerala', 'LA' => 'Ladakh', 'LD' => 'Lakshadweep',
+        'MP' => 'Madhya Pradesh', 'MH' => 'Maharashtra', 'MN' => 'Manipur', 'ML' => 'Meghalaya',
+        'MZ' => 'Mizoram', 'NL' => 'Nagaland', 'OR' => 'Odisha', 'OD' => 'Odisha', 'PY' => 'Puducherry',
+        'PB' => 'Punjab', 'RJ' => 'Rajasthan', 'SK' => 'Sikkim', 'TN' => 'Tamil Nadu',
+        'TG' => 'Telangana', 'TS' => 'Telangana', 'TR' => 'Tripura', 'UP' => 'Uttar Pradesh',
+        'UK' => 'Uttarakhand', 'UT' => 'Uttarakhand', 'WB' => 'West Bengal',
+    ];
+
+    /** Looks up the full state name for a pincode via Delhivery's classic pincode-serviceability endpoint (the only place we can get it — our own address form never collects state). */
+    private function resolveState(string $pin): string
+    {
+        $ch = curl_init("https://track.delhivery.com/c/api/pin-codes/json/?filter_codes={$pin}");
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HTTPHEADER => ['Authorization: Token ' . $this->env('DELHIVERY_API_TOKEN'), 'Accept: application/json'],
+            CURLOPT_TIMEOUT => 15,
+        ]);
+        $body = curl_exec($ch);
+        curl_close($ch);
+
+        $code = json_decode($body, true)['delivery_codes'][0]['postal_code']['state_code'] ?? null;
+        if (!$code) {
+            throw new RuntimeException("Could not resolve a state for pincode {$pin} — it may not be serviceable.");
+        }
+        return self::STATE_NAMES[strtoupper($code)] ?? $code;
+    }
+
+    /**
+     * Creates a reverse pickup (RVP/DTO) order via Delhivery's classic API
+     * — collects one item back from the customer's address and returns it
+     * to this account's own warehouse. Returns the real waybill (AWB) on
+     * success. $item needs: product_name, qty, unit_price. $address needs:
+     * name, phone, line, city, pin.
+     */
+    public function createReversePickup(string $orderCode, array $item, array $address): array
+    {
+        $customerState = $this->resolveState($address['pin']);
+
+        $payload = [
+            'shipments' => [[
+                'order' => 'RVP-' . $orderCode . '-' . substr(md5(uniqid('', true)), 0, 6),
+                'order_date' => date('d-m-Y'),
+                'payment_mode' => 'Pickup',
+                'name' => $address['name'],
+                'phone' => preg_replace('/\D/', '', (string) $address['phone']),
+                'add' => $address['line'],
+                'city' => $address['city'],
+                'state' => $customerState,
+                'country' => 'India',
+                'pin' => $address['pin'],
+                'weight' => '150.0 gm',
+                'quantity' => (int) $item['qty'],
+                'products_desc' => $item['product_name'],
+                'total_amount' => (float) $item['unit_price'] * (int) $item['qty'],
+                'shipping_mode' => 'Surface',
+                'return_name' => $this->env('DELHIVERY_RETURN_NAME'),
+                'return_add' => $this->env('DELHIVERY_RETURN_ADD'),
+                'return_city' => $this->env('DELHIVERY_RETURN_CITY'),
+                'return_state' => $this->env('DELHIVERY_RETURN_STATE'),
+                'return_country' => $this->env('DELHIVERY_RETURN_COUNTRY'),
+                'return_pin' => $this->env('DELHIVERY_RETURN_PIN'),
+                'return_phone' => preg_replace('/\D/', '', $this->env('DELHIVERY_RETURN_PHONE')),
+            ]],
+            'pickup_location' => ['name' => $this->env('DELHIVERY_PICKUP_LOCATION_NAME')],
+        ];
+
+        $ch = curl_init('https://track.delhivery.com/api/cmu/create.json');
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_POST => true,
+            CURLOPT_HTTPHEADER => [
+                'Authorization: Token ' . $this->env('DELHIVERY_API_TOKEN'),
+                'Content-Type: application/json',
+            ],
+            // Delhivery's classic API genuinely expects this literal
+            // "format=json&data=<json>" string as the body, despite the
+            // Content-Type header saying JSON — confirmed directly from
+            // their own official example code, not a guess.
+            CURLOPT_POSTFIELDS => 'format=json&data=' . json_encode($payload),
+            CURLOPT_TIMEOUT => 30,
+        ]);
+        $raw = curl_exec($ch);
+        $status = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+
+        if ($raw === false) {
+            throw new RuntimeException('Delhivery reverse pickup request failed to connect.');
+        }
+        $result = json_decode($raw, true);
+        $package = $result['packages'][0] ?? null;
+
+        if ($status >= 400 || !$result || ($result['success'] ?? true) === false || ($package && ($package['status'] ?? '') === 'Error')) {
+            $reason = $package['remarks'][0] ?? $result['rmk'] ?? $raw;
+            throw new RuntimeException("Delhivery reverse pickup failed: {$reason}");
+        }
+
+        $awb = $package['waybill'] ?? null;
+        if (!$awb) {
+            throw new RuntimeException('Delhivery accepted the reverse pickup but returned no waybill: ' . $raw);
+        }
+
+        return ['awb' => $awb, 'raw' => $result];
     }
 }

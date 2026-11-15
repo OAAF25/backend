@@ -372,6 +372,22 @@ class OrderController
         }
         $order['items'] = $this->itemsFor($pdo, (int) $order['id']);
         unset($order['refund_error']); // raw Razorpay error text — admin/merchant debugging detail only
+
+        // So the frontend can hide the Return/Exchange button once the
+        // 7-day window has actually closed, instead of only finding out
+        // when the request itself gets rejected.
+        $order['return_window_open'] = false;
+        $order['delivered_at'] = null;
+        if ($order['status'] === 'Delivered') {
+            $deliveredAt = $pdo->prepare(
+                "SELECT changed_at FROM order_status_history WHERE order_id = ? AND status = 'Delivered' ORDER BY changed_at DESC LIMIT 1"
+            );
+            $deliveredAt->execute([$order['id']]);
+            $deliveredAt = $deliveredAt->fetch()['changed_at'] ?? null;
+            $order['delivered_at'] = $deliveredAt;
+            $order['return_window_open'] = $deliveredAt && (time() - strtotime($deliveredAt)) <= 7 * 86400;
+        }
+
         Response::ok(['order' => $order]);
     }
 

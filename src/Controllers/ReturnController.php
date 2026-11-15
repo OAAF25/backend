@@ -7,6 +7,7 @@ use App\Middleware\Auth;
 use App\Middleware\RateLimiter;
 use App\Services\RazorpayService;
 use App\Services\EmailService;
+use App\Services\DelhiveryService;
 
 /**
  * Post-delivery return/exchange requests — separate from order
@@ -92,12 +93,15 @@ class ReturnController
             Response::error('That item was not found on this order.');
         }
 
+        // Only "Rejected" allows a retry — "Completed" means a Return was
+        // already refunded (or an Exchange already fulfilled), so a second
+        // request on the same item would double-claim it.
         $dupStmt = $pdo->prepare(
-            "SELECT id FROM return_requests WHERE order_item_id = ? AND status IN ('Requested','Approved','Processing')"
+            "SELECT id FROM return_requests WHERE order_item_id = ? AND status IN ('Requested','Approved','Processing','Completed')"
         );
         $dupStmt->execute([$itemId]);
         if ($dupStmt->fetch()) {
-            Response::error('A return/exchange request is already in progress for this item.');
+            Response::error('A return/exchange request already exists for this item.');
         }
 
         $pdo->prepare(
@@ -157,7 +161,9 @@ class ReturnController
         $orderId = $_GET['order_id'] ?? '';
 
         $sql = "SELECT r.*, o.order_code, u.name AS customer_name, u.email AS customer_email,
-                       i.product_name, i.product_image, i.unit_price, i.qty, o.payment_method, o.razorpay_payment_id
+                       o.address_name, o.address_phone, o.address_line, o.address_city, o.address_pin,
+                       i.product_name, i.product_image, i.unit_price, i.qty, o.payment_method, o.razorpay_payment_id,
+                       (SELECT MAX(h.changed_at) FROM order_status_history h WHERE h.order_id = o.id AND h.status = 'Delivered') AS delivered_at
                 FROM return_requests r
                 JOIN orders o ON o.id = r.order_id
                 JOIN users u ON u.id = r.user_id
@@ -212,6 +218,7 @@ class ReturnController
 
         $stmt = $pdo->prepare(
             "SELECT r.*, i.unit_price, i.qty, i.product_name, o.payment_method, o.razorpay_payment_id, o.order_code,
+                    o.address_name, o.address_phone, o.address_line, o.address_city, o.address_pin,
                     u.name AS customer_name, u.email AS customer_email
              FROM return_requests r
              JOIN order_items i ON i.id = r.order_item_id
@@ -248,6 +255,30 @@ class ReturnController
             }
         }
 
+        // Approving a claim is also the moment we book the actual reverse
+        // pickup — only once, and only if Delhivery's classic API is
+        // configured. A failure here doesn't block the approval itself;
+        // it's surfaced so the admin knows to arrange pickup manually.
+        $pickupMessage = null;
+        if ($status === 'Approved' && !$req['reverse_awb'] && ($_ENV['DELHIVERY_ENABLED'] ?? 'false') === 'true') {
+            try {
+                $pickup = (new DelhiveryService())->createReversePickup(
+                    $req['order_code'],
+                    ['product_name' => $req['product_name'], 'qty' => $req['qty'], 'unit_price' => $req['unit_price']],
+                    [
+                        'name' => $req['address_name'], 'phone' => $req['address_phone'],
+                        'line' => $req['address_line'], 'city' => $req['address_city'], 'pin' => $req['address_pin'],
+                    ]
+                );
+                $pdo->prepare("UPDATE return_requests SET reverse_awb = ? WHERE id = ?")->execute([$pickup['awb'], $id]);
+                $pickupMessage = "Reverse pickup booked — AWB {$pickup['awb']}.";
+            } catch (\Throwable $e) {
+                $pdo->prepare("UPDATE return_requests SET reverse_pickup_error = ? WHERE id = ?")
+                    ->execute([substr($e->getMessage(), 0, 1000), $id]);
+                $pickupMessage = 'Approved, but automatic pickup booking failed — arrange it manually. (' . $e->getMessage() . ')';
+            }
+        }
+
         $stmt = $pdo->prepare("UPDATE return_requests SET status = ?, admin_notes = COALESCE(?, admin_notes) WHERE id = ?");
         $stmt->execute([$status, $notes, $id]);
 
@@ -257,6 +288,6 @@ class ReturnController
             );
         }
 
-        Response::ok(['refund_message' => $refundMessage]);
+        Response::ok(['refund_message' => $refundMessage, 'pickup_message' => $pickupMessage]);
     }
 }
