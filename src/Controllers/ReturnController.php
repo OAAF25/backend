@@ -6,6 +6,7 @@ use App\Response;
 use App\Middleware\Auth;
 use App\Middleware\RateLimiter;
 use App\Services\RazorpayService;
+use App\Services\EmailService;
 
 /**
  * Post-delivery return/exchange requests — separate from order
@@ -84,9 +85,10 @@ class ReturnController
             Response::error('Please attach no more than 5 photos.');
         }
 
-        $itemStmt = $pdo->prepare("SELECT id FROM order_items WHERE id = ? AND order_id = ?");
+        $itemStmt = $pdo->prepare("SELECT id, product_name FROM order_items WHERE id = ? AND order_id = ?");
         $itemStmt->execute([$itemId, $order['id']]);
-        if (!$itemStmt->fetch()) {
+        $item = $itemStmt->fetch();
+        if (!$item) {
             Response::error('That item was not found on this order.');
         }
 
@@ -105,6 +107,17 @@ class ReturnController
             $order['id'], $itemId, $userId, $type, $reason, $description,
             json_encode($photos), $requestedSize, $requestedNote,
         ]);
+
+        $userStmt = $pdo->prepare("SELECT name, email FROM users WHERE id = ?");
+        $userStmt->execute([$userId]);
+        if ($customer = $userStmt->fetch()) {
+            $email = new EmailService();
+            $email->sendReturnRequested($customer['email'], $customer['name'], $code, $type, $item['product_name']);
+            $adminEmail = $_ENV['ADMIN_EMAIL'] ?? '';
+            if ($adminEmail) {
+                $email->sendAdminReturnAlert($adminEmail, $code, $type, $item['product_name'], $customer['name']);
+            }
+        }
 
         Response::ok(['id' => (int) $pdo->lastInsertId()]);
     }
@@ -198,10 +211,12 @@ class ReturnController
         }
 
         $stmt = $pdo->prepare(
-            "SELECT r.*, i.unit_price, i.qty, o.payment_method, o.razorpay_payment_id
+            "SELECT r.*, i.unit_price, i.qty, i.product_name, o.payment_method, o.razorpay_payment_id, o.order_code,
+                    u.name AS customer_name, u.email AS customer_email
              FROM return_requests r
              JOIN order_items i ON i.id = r.order_item_id
              JOIN orders o ON o.id = r.order_id
+             JOIN users u ON u.id = r.user_id
              WHERE r.id = ?"
         );
         $stmt->execute([$id]);
@@ -235,6 +250,12 @@ class ReturnController
 
         $stmt = $pdo->prepare("UPDATE return_requests SET status = ?, admin_notes = COALESCE(?, admin_notes) WHERE id = ?");
         $stmt->execute([$status, $notes, $id]);
+
+        if ($status !== $req['status']) {
+            (new EmailService())->sendReturnStatusUpdate(
+                $req['customer_email'], $req['customer_name'], $req['order_code'], $req['type'], $req['product_name'], $status
+            );
+        }
 
         Response::ok(['refund_message' => $refundMessage]);
     }

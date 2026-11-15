@@ -7,6 +7,7 @@ use App\Middleware\Auth;
 use App\Middleware\RateLimiter;
 use App\Services\DelhiveryService;
 use App\Services\RazorpayService;
+use App\Services\EmailService;
 
 class OrderController
 {
@@ -285,6 +286,12 @@ class OrderController
             $this->logStatus($pdo, $orderId, 'Placed');
             $pdo->commit();
 
+            $user = $pdo->prepare("SELECT name, email FROM users WHERE id = ?");
+            $user->execute([$userId]);
+            if ($u = $user->fetch()) {
+                (new EmailService())->sendOrderPlaced($u['email'], $u['name'], $code, $total);
+            }
+
             return ['order_id' => $orderId, 'order_code' => $code];
         } catch (\Throwable $e) {
             $pdo->rollBack();
@@ -394,6 +401,9 @@ class OrderController
         $customerMessage = $refund['refunded']
             ? 'Refund initiated — it will reflect in 5-7 business days.'
             : 'Your order has been cancelled.';
+        if ($user = $this->customerFor($pdo, (int) $order['id'])) {
+            (new EmailService())->sendOrderCancelled($user['email'], $user['name'], $code);
+        }
         Response::ok(['refunded' => $refund['refunded'], 'refund_message' => $customerMessage]);
     }
 
@@ -445,6 +455,14 @@ class OrderController
         $stmt = $pdo->prepare("SELECT * FROM order_items WHERE order_id = ?");
         $stmt->execute([$orderId]);
         return $stmt->fetchAll();
+    }
+
+    /** {name, email} of the customer who placed order $orderId — null if somehow missing. */
+    private function customerFor(\PDO $pdo, int $orderId): ?array
+    {
+        $stmt = $pdo->prepare("SELECT u.name, u.email FROM orders o JOIN users u ON u.id = o.user_id WHERE o.id = ?");
+        $stmt->execute([$orderId]);
+        return $stmt->fetch() ?: null;
     }
 
     /** GET /api/admin/orders?status=&from=&to=&search= */
@@ -518,6 +536,13 @@ class OrderController
         $otp ? $stmt->execute([$next, $otp, $id]) : $stmt->execute([$next, $id]);
 
         $this->logStatus($pdo, (int) $id, $next);
+
+        if ($otp && ($user = $this->customerFor($pdo, (int) $id))) {
+            $codeRow = $pdo->prepare("SELECT order_code FROM orders WHERE id = ?");
+            $codeRow->execute([$id]);
+            $orderCode = $codeRow->fetch()['order_code'] ?? '';
+            (new EmailService())->sendOrderOutForDelivery($user['email'], $user['name'], $orderCode, $otp);
+        }
         Response::ok();
     }
 
@@ -528,7 +553,7 @@ class OrderController
         $b = $this->body();
         $pdo = Database::conn();
 
-        $stmt = $pdo->prepare("SELECT delivery_otp FROM orders WHERE id = ?");
+        $stmt = $pdo->prepare("SELECT delivery_otp, order_code FROM orders WHERE id = ?");
         $stmt->execute([$id]);
         $row = $stmt->fetch();
 
@@ -538,6 +563,10 @@ class OrderController
 
         $pdo->prepare("UPDATE orders SET status = 'Delivered' WHERE id = ?")->execute([$id]);
         $this->logStatus($pdo, (int) $id, 'Delivered');
+
+        if ($user = $this->customerFor($pdo, (int) $id)) {
+            (new EmailService())->sendOrderDelivered($user['email'], $user['name'], $row['order_code']);
+        }
         Response::ok();
     }
 
@@ -614,7 +643,7 @@ class OrderController
         Auth::requireAdmin();
         $pdo = Database::conn();
 
-        $stmt = $pdo->prepare("SELECT id, payment_method, razorpay_payment_id, refund_id FROM orders WHERE id = ?");
+        $stmt = $pdo->prepare("SELECT id, order_code, payment_method, razorpay_payment_id, refund_id FROM orders WHERE id = ?");
         $stmt->execute([$id]);
         $order = $stmt->fetch();
         if (!$order) {
@@ -625,6 +654,9 @@ class OrderController
         $this->logStatus($pdo, (int) $id, 'Cancelled');
 
         $refund = $this->refundIfPaid($pdo, $order);
+        if ($user = $this->customerFor($pdo, (int) $id)) {
+            (new EmailService())->sendOrderCancelled($user['email'], $user['name'], $order['order_code']);
+        }
         Response::ok(['refunded' => $refund['refunded'], 'refund_message' => $refund['message']]);
     }
 

@@ -46,6 +46,7 @@ use App\Controllers\ReviewController;
 use App\Controllers\UploadController;
 use App\Controllers\SecurityController;
 use App\Controllers\ReturnController;
+use App\Controllers\ContactController;
 use App\Middleware\Csrf;
 
 $allowedOrigin = $_ENV['FRONTEND_URL'] ?? 'http://localhost:5173';
@@ -88,6 +89,8 @@ $router = new Router();
 // Auth — one login/session for everyone; role ('user'/'admin') on the user decides access
 $router->get('/api/auth/csrf-token', [AuthController::class, 'csrfToken']);
 $router->post('/api/auth/signup', [AuthController::class, 'signup']);
+$router->post('/api/auth/verify-email', [AuthController::class, 'verifyEmail']);
+$router->post('/api/auth/resend-otp', [AuthController::class, 'resendOtp']);
 $router->post('/api/auth/login', [AuthController::class, 'login']);
 $router->post('/api/auth/logout', [AuthController::class, 'logout']);
 $router->get('/api/auth/me', [AuthController::class, 'me']);
@@ -99,6 +102,7 @@ $router->get('/api/content/{section}', [ContentController::class, 'index']);
 $router->get('/api/featured', [ContentController::class, 'featuredIndex']);
 $router->get('/api/reviews', [ReviewController::class, 'index']);
 $router->post('/api/reviews', [ReviewController::class, 'store']);
+$router->post('/api/contact', [ContactController::class, 'store']);
 
 // Razorpay webhook — server-to-server, verified via signature, not session/CSRF
 $router->post('/api/webhooks/razorpay', [OrderController::class, 'webhook']);
