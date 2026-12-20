@@ -34,7 +34,7 @@ class OrderController
     private function validateAddress(array $address): void
     {
         $fields = [
-            'name' => 120, 'phone' => 20, 'line' => 255, 'city' => 100, 'pin' => 10,
+            'name' => 120, 'phone' => 20, 'line' => 255, 'city' => 100, 'state' => 100, 'pin' => 10,
         ];
         foreach ($fields as $key => $maxLen) {
             $value = trim((string) ($address[$key] ?? ''));
@@ -91,6 +91,63 @@ class OrderController
         return [$items, $total];
     }
 
+    /** Flat delivery fee for subtotals under the free-delivery threshold — applies to everyone, permanently. */
+    private const FREE_DELIVERY_THRESHOLD = 1499.0;
+    private const DELIVERY_FEE = 49.0;
+    private const FIRST100_DISCOUNT_RATE = 0.10;
+
+    /**
+     * Computes the delivery fee and, if a first-100-orders slot is still
+     * available, claims it and applies the 10% discount — atomically, via a
+     * row lock on promo_counters held for the rest of the caller's
+     * transaction, so concurrent checkouts can never claim more than 100
+     * slots between them. Must be called inside an already-open transaction
+     * on $pdo.
+     */
+    private function applyPromoAndFee(\PDO $pdo, float $itemsSubtotal): array
+    {
+        $deliveryFee = $itemsSubtotal >= self::FREE_DELIVERY_THRESHOLD ? 0.0 : self::DELIVERY_FEE;
+
+        $stmt = $pdo->prepare("SELECT claimed_count, limit_count FROM promo_counters WHERE promo_key = 'first100' FOR UPDATE");
+        $stmt->execute();
+        $counter = $stmt->fetch();
+
+        $claimed = false;
+        if ($counter && (int) $counter['claimed_count'] < (int) $counter['limit_count']) {
+            $pdo->prepare("UPDATE promo_counters SET claimed_count = claimed_count + 1 WHERE promo_key = 'first100'")->execute();
+            $claimed = true;
+        }
+
+        $discount = $claimed ? round($itemsSubtotal * self::FIRST100_DISCOUNT_RATE, 2) : 0.0;
+        $total = round($itemsSubtotal - $discount + $deliveryFee, 2);
+
+        return [
+            'delivery_fee' => $deliveryFee,
+            'discount_amount' => $discount,
+            'promo_claimed' => $claimed,
+            'total' => $total,
+        ];
+    }
+
+    /** GET /api/promo/first100 — public counter for the homepage/cart banner. */
+    public function promoStatus(): void
+    {
+        $pdo = Database::conn();
+        $stmt = $pdo->prepare("SELECT claimed_count, limit_count FROM promo_counters WHERE promo_key = 'first100'");
+        $stmt->execute();
+        $row = $stmt->fetch();
+        $claimed = $row ? (int) $row['claimed_count'] : 0;
+        $limit = $row ? (int) $row['limit_count'] : 100;
+        Response::ok([
+            'claimed' => $claimed,
+            'limit' => $limit,
+            'remaining' => max(0, $limit - $claimed),
+            'active' => $claimed < $limit,
+            'free_delivery_threshold' => self::FREE_DELIVERY_THRESHOLD,
+            'delivery_fee' => self::DELIVERY_FEE,
+        ]);
+    }
+
     /**
      * POST /api/payments/razorpay/order — creates the Razorpay order for the
      * cart total and persists the full pending order (items + address) in
@@ -118,21 +175,33 @@ class OrderController
             Response::error($e->getMessage());
         }
 
+        $pdo = Database::conn();
+        $pdo->beginTransaction();
+        $pricing = $this->applyPromoAndFee($pdo, $total);
+        $pdo->commit();
+
         try {
-            $order = (new RazorpayService())->createOrder($total, 'OAA-' . time() . '-' . $userId);
+            $order = (new RazorpayService())->createOrder($pricing['total'], 'OAA-' . time() . '-' . $userId);
         } catch (\Throwable $e) {
             Response::error('Could not start payment. Please try again.', 502);
         }
 
-        $pdo = Database::conn();
         $pdo->prepare(
-            "INSERT INTO pending_razorpay_orders (razorpay_order_id, user_id, amount, items_json, address_json) VALUES (?, ?, ?, ?, ?)"
-        )->execute([$order['id'], $userId, $total, json_encode($items), json_encode($address)]);
+            "INSERT INTO pending_razorpay_orders (razorpay_order_id, user_id, amount, items_subtotal, delivery_fee, discount_amount, promo_first100, items_json, address_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        )->execute([
+            $order['id'], $userId, $pricing['total'], $total, $pricing['delivery_fee'],
+            $pricing['discount_amount'], $pricing['promo_claimed'] ? 1 : 0,
+            json_encode($items), json_encode($address),
+        ]);
 
         Response::ok([
             'order_id' => $order['id'],
             'amount' => $order['amount'],
             'key_id' => $_ENV['RAZORPAY_KEY_ID'] ?? '',
+            'items_subtotal' => $total,
+            'delivery_fee' => $pricing['delivery_fee'],
+            'discount_amount' => $pricing['discount_amount'],
+            'promo_first100' => $pricing['promo_claimed'],
         ]);
     }
 
@@ -235,11 +304,17 @@ class OrderController
 
         $items = json_decode($pending['items_json'], true) ?? [];
         $address = json_decode($pending['address_json'], true) ?? [];
+        $pricing = [
+            'delivery_fee' => (float) $pending['delivery_fee'],
+            'discount_amount' => (float) $pending['discount_amount'],
+            'promo_claimed' => (bool) $pending['promo_first100'],
+            'total' => (float) $pending['amount'],
+        ];
 
         try {
             return $this->createOrderRow(
-                (int) $pending['user_id'], $items, $address, (float) $pending['amount'],
-                'Razorpay', $razorpayOrderId, $razorpayPaymentId
+                (int) $pending['user_id'], $items, $address, (float) $pending['items_subtotal'],
+                'Razorpay', $razorpayOrderId, $razorpayPaymentId, $pricing
             );
         } catch (\Throwable $e) {
             // orders.razorpay_order_id is UNIQUE — if a concurrent request
@@ -252,23 +327,39 @@ class OrderController
         }
     }
 
-    /** Shared by the COD path and both Razorpay finalization paths — inserts the order + its items + 'Placed' history in one transaction. */
+    /**
+     * Shared by the COD path and both Razorpay finalization paths — inserts
+     * the order + its items + 'Placed' history in one transaction.
+     *
+     * $itemsSubtotal is the raw cart total before delivery fee/discount. If
+     * $pricing is null (COD — nothing was claimed yet), the first-100 slot
+     * is claimed and priced here, inside this transaction. If $pricing is
+     * given (Razorpay — already claimed and charged at order-creation
+     * time), it's used as-is so the order matches what was actually charged.
+     */
     private function createOrderRow(
-        int $userId, array $items, array $address, float $total,
-        string $paymentMethod, ?string $razorpayOrderId, ?string $razorpayPaymentId
+        int $userId, array $items, array $address, float $itemsSubtotal,
+        string $paymentMethod, ?string $razorpayOrderId, ?string $razorpayPaymentId,
+        ?array $pricing = null
     ): array {
         $pdo = Database::conn();
         $pdo->beginTransaction();
         try {
+            if ($pricing === null) {
+                $pricing = $this->applyPromoAndFee($pdo, $itemsSubtotal);
+            }
+            $total = $pricing['total'];
+
             $stmt = $pdo->prepare(
-                "INSERT INTO orders (order_code, user_id, total_amount, payment_method, razorpay_order_id, razorpay_payment_id, address_name, address_phone, address_line, address_city, address_pin)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                "INSERT INTO orders (order_code, user_id, total_amount, items_subtotal, delivery_fee, discount_amount, promo_first100, payment_method, razorpay_order_id, razorpay_payment_id, address_name, address_phone, address_line, address_city, address_state, address_pin)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             );
             $code = $this->orderCode();
             $stmt->execute([
-                $code, $userId, $total, $paymentMethod, $razorpayOrderId, $razorpayPaymentId,
+                $code, $userId, $total, $itemsSubtotal, $pricing['delivery_fee'], $pricing['discount_amount'],
+                $pricing['promo_claimed'] ? 1 : 0, $paymentMethod, $razorpayOrderId, $razorpayPaymentId,
                 $address['name'] ?? '', $address['phone'] ?? '', $address['line'] ?? '',
-                $address['city'] ?? '', $address['pin'] ?? '',
+                $address['city'] ?? '', $address['state'] ?? '', $address['pin'] ?? '',
             ]);
             $orderId = (int) $pdo->lastInsertId();
 

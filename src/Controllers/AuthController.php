@@ -32,11 +32,12 @@ class AuthController
         $email = trim($b['email'] ?? '');
         $phone = trim($b['phone'] ?? '');
         $password = $b['password'] ?? '';
+        $acceptedTerms = $b['accepted_terms'] ?? false;
 
         if (!$name) {
             Response::error('Please enter your full name.');
         }
-        if (!$email || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        if (!$email || !filter_var($email, FILTER_VALIDATE_EMAIL) || !preg_match('/\.[a-zA-Z]{2,}$/', $email)) {
             Response::error('Please enter a valid email address.');
         }
         if (!preg_match('/^[6-9][0-9]{9}$/', $phone)) {
@@ -44,6 +45,9 @@ class AuthController
         }
         if (strlen($password) < 8) {
             Response::error('Password must be at least 8 characters.');
+        }
+        if ($acceptedTerms !== true) {
+            Response::error('You must agree to the Terms & Conditions and Privacy Policy to create an account.');
         }
 
         $pdo = Database::conn();
@@ -62,10 +66,11 @@ class AuthController
         $hash = password_hash($password, PASSWORD_ARGON2ID);
         $otp = (string) random_int(100000, 999999);
         $pdo->prepare(
-            "INSERT INTO pending_signups (email, name, phone, password_hash, otp, otp_expires_at)
-             VALUES (?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL 15 MINUTE))
+            "INSERT INTO pending_signups (email, name, phone, password_hash, otp, otp_expires_at, terms_accepted_at)
+             VALUES (?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL 15 MINUTE), NOW())
              ON DUPLICATE KEY UPDATE name = VALUES(name), phone = VALUES(phone),
-               password_hash = VALUES(password_hash), otp = VALUES(otp), otp_expires_at = VALUES(otp_expires_at)"
+               password_hash = VALUES(password_hash), otp = VALUES(otp), otp_expires_at = VALUES(otp_expires_at),
+               terms_accepted_at = VALUES(terms_accepted_at)"
         )->execute([$email, $name, $phone, $hash, $otp]);
 
         try {
@@ -105,9 +110,9 @@ class AuthController
         $pdo->beginTransaction();
         try {
             $stmt = $pdo->prepare(
-                "INSERT INTO users (name, email, phone, password_hash, email_verified) VALUES (?, ?, ?, ?, 1)"
+                "INSERT INTO users (name, email, phone, password_hash, email_verified, terms_accepted_at) VALUES (?, ?, ?, ?, 1, ?)"
             );
-            $stmt->execute([$pending['name'], $pending['email'], $pending['phone'], $pending['password_hash']]);
+            $stmt->execute([$pending['name'], $pending['email'], $pending['phone'], $pending['password_hash'], $pending['terms_accepted_at']]);
             $userId = (int) $pdo->lastInsertId();
             $pdo->prepare("DELETE FROM pending_signups WHERE email = ?")->execute([$email]);
             $pdo->commit();

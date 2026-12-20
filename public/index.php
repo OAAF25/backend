@@ -47,6 +47,7 @@ use App\Controllers\UploadController;
 use App\Controllers\SecurityController;
 use App\Controllers\ReturnController;
 use App\Controllers\ContactController;
+use App\Controllers\AddressController;
 use App\Middleware\Csrf;
 
 $allowedOrigin = $_ENV['FRONTEND_URL'] ?? 'http://localhost:5173';
@@ -103,6 +104,7 @@ $router->get('/api/featured', [ContentController::class, 'featuredIndex']);
 $router->get('/api/reviews', [ReviewController::class, 'index']);
 $router->post('/api/reviews', [ReviewController::class, 'store']);
 $router->post('/api/contact', [ContactController::class, 'store']);
+$router->get('/api/promo/first100', [OrderController::class, 'promoStatus']);
 
 // Razorpay webhook — server-to-server, verified via signature, not session/CSRF
 $router->post('/api/webhooks/razorpay', [OrderController::class, 'webhook']);
@@ -116,6 +118,11 @@ $router->put('/api/orders/{id}/cancel', [OrderController::class, 'myCancel']);
 $router->post('/api/orders/{code}/returns', [ReturnController::class, 'store']);
 $router->get('/api/orders/{code}/returns', [ReturnController::class, 'myList']);
 $router->post('/api/uploads/return-photo', [UploadController::class, 'customerStore']);
+$router->get('/api/addresses', [AddressController::class, 'index']);
+$router->post('/api/addresses', [AddressController::class, 'store']);
+$router->put('/api/addresses/{id}', [AddressController::class, 'update']);
+$router->delete('/api/addresses/{id}', [AddressController::class, 'destroy']);
+$router->put('/api/addresses/{id}/default', [AddressController::class, 'makeDefault']);
 
 // Admin: products
 $router->get('/api/admin/products', [ProductController::class, 'adminIndex']);
