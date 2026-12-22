@@ -4,6 +4,7 @@ namespace App\Controllers;
 use App\Database;
 use App\Response;
 use App\Middleware\Auth;
+use App\Middleware\RateLimiter;
 
 /**
  * Saved delivery addresses — lets a customer keep more than one address
@@ -18,6 +19,14 @@ class AddressController
     private function body(): array
     {
         return json_decode(file_get_contents('php://input'), true) ?? [];
+    }
+
+    /** Shared bucket across add/edit/delete/set-default — these are all low-value writes to one's own account. */
+    private function limitWrite(): void
+    {
+        $rlKey = RateLimiter::clientKey('address-write');
+        RateLimiter::check($rlKey, 30, 3600); // 30 address writes/hour/IP
+        RateLimiter::hit($rlKey);
     }
 
     private function validate(array $b): array
@@ -54,6 +63,7 @@ class AddressController
     public function store(): void
     {
         $userId = Auth::requireUser();
+        $this->limitWrite();
         $pdo = Database::conn();
 
         try {
@@ -86,6 +96,7 @@ class AddressController
     public function update(string $id): void
     {
         $userId = Auth::requireUser();
+        $this->limitWrite();
         $pdo = Database::conn();
         $addressId = (int) $id;
 
@@ -110,6 +121,7 @@ class AddressController
     public function destroy(string $id): void
     {
         $userId = Auth::requireUser();
+        $this->limitWrite();
         $pdo = Database::conn();
         $addressId = (int) $id;
 
@@ -138,6 +150,7 @@ class AddressController
     public function makeDefault(string $id): void
     {
         $userId = Auth::requireUser();
+        $this->limitWrite();
         $pdo = Database::conn();
         $addressId = (int) $id;
 

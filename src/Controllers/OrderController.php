@@ -582,6 +582,10 @@ class OrderController
     public function myCancel(string $code): void
     {
         $userId = Auth::requireUser();
+        $rlKey = RateLimiter::clientKey('order-cancel');
+        RateLimiter::check($rlKey, 10, 3600); // 10 cancellations/hour/IP
+        RateLimiter::hit($rlKey);
+
         $pdo = Database::conn();
         $stmt = $pdo->prepare("SELECT id, status, payment_method, razorpay_payment_id, refund_id, promo_first100 FROM orders WHERE order_code = ? AND user_id = ?");
         $stmt->execute([$code, $userId]);
