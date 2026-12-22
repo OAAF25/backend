@@ -63,7 +63,7 @@ class OrderController
             throw new \RuntimeException('Your cart is empty.');
         }
         $pdo = Database::conn();
-        $stmt = $pdo->prepare("SELECT id, name, image_url, price FROM products WHERE id = ? AND is_hidden = 0");
+        $stmt = $pdo->prepare("SELECT id, name, image_url, price, gst_rate, hsn_code FROM products WHERE id = ? AND is_hidden = 0");
 
         $items = [];
         $total = 0.0;
@@ -85,10 +85,18 @@ class OrderController
                 'image' => $product['image_url'],
                 'qty' => $qty,
                 'price' => $price,
+                'gst_rate' => (float) $product['gst_rate'],
+                'hsn_code' => $product['hsn_code'],
             ];
             $total += $price * $qty;
         }
         return [$items, $total];
+    }
+
+    /** Case/whitespace-insensitive state match — buyer's typed state vs. the business's registered state. */
+    private function sameState(string $a, string $b): bool
+    {
+        return strtolower(trim($a)) === strtolower(trim($b));
     }
 
     /** Flat delivery fee for subtotals under the free-delivery threshold — applies to everyone, permanently. */
@@ -97,14 +105,19 @@ class OrderController
     private const FIRST100_DISCOUNT_RATE = 0.10;
 
     /**
-     * Computes the delivery fee and, if a first-100-orders slot is still
-     * available, claims it and applies the 10% discount — atomically, via a
-     * row lock on promo_counters held for the rest of the caller's
-     * transaction, so concurrent checkouts can never claim more than 100
-     * slots between them. Must be called inside an already-open transaction
-     * on $pdo.
+     * Computes the delivery fee, the first-100-orders discount (claimed
+     * atomically via a row lock on promo_counters, held for the rest of the
+     * caller's transaction so concurrent checkouts can never claim more
+     * than 100 slots between them), and real per-line GST — each item's own
+     * gst_rate applied to its taxable value *after* its share of the promo
+     * discount, split into CGST+SGST (buyer and business in the same
+     * state) or IGST (different states), the same way a real invoice would
+     * itemise it. If BUSINESS_GSTIN isn't configured yet, GST is left at
+     * zero everywhere rather than guessing a rate/registration.
+     *
+     * Must be called inside an already-open transaction on $pdo.
      */
-    private function applyPromoAndFee(\PDO $pdo, float $itemsSubtotal): array
+    private function priceOrder(\PDO $pdo, array $items, float $itemsSubtotal, string $buyerState): array
     {
         $deliveryFee = $itemsSubtotal >= self::FREE_DELIVERY_THRESHOLD ? 0.0 : self::DELIVERY_FEE;
 
@@ -119,12 +132,65 @@ class OrderController
         }
 
         $discount = $claimed ? round($itemsSubtotal * self::FIRST100_DISCOUNT_RATE, 2) : 0.0;
-        $total = round($itemsSubtotal - $discount + $deliveryFee, 2);
+        $discountRatio = $itemsSubtotal > 0 ? $discount / $itemsSubtotal : 0.0;
+
+        $gstin = trim((string) ($_ENV['BUSINESS_GSTIN'] ?? ''));
+        $sellerState = trim((string) ($_ENV['BUSINESS_STATE'] ?? ''));
+        $gstConfigured = $gstin !== '' && $sellerState !== '';
+        $intraState = $gstConfigured && $this->sameState($sellerState, $buyerState);
+
+        $taxableValue = 0.0;
+        $cgstTotal = 0.0;
+        $sgstTotal = 0.0;
+        $igstTotal = 0.0;
+        $pricedItemsOut = [];
+
+        foreach ($items as $item) {
+            $lineGross = $item['price'] * $item['qty'];
+            $lineDiscount = round($lineGross * $discountRatio, 2);
+            $lineTaxable = round($lineGross - $lineDiscount, 2);
+            $lineGst = 0.0;
+            $lineCgst = 0.0;
+            $lineSgst = 0.0;
+            $lineIgst = 0.0;
+
+            if ($gstConfigured) {
+                $lineGst = round($lineTaxable * ($item['gst_rate'] / 100), 2);
+                if ($intraState) {
+                    $lineCgst = round($lineGst / 2, 2);
+                    $lineSgst = round($lineGst - $lineCgst, 2);
+                } else {
+                    $lineIgst = $lineGst;
+                }
+            }
+
+            $taxableValue += $lineTaxable;
+            $cgstTotal += $lineCgst;
+            $sgstTotal += $lineSgst;
+            $igstTotal += $lineIgst;
+
+            $pricedItemsOut[] = $item + [
+                'taxable_value' => $lineTaxable,
+                'cgst_amount' => $lineCgst,
+                'sgst_amount' => $lineSgst,
+                'igst_amount' => $lineIgst,
+            ];
+        }
+
+        $gstAmount = round($cgstTotal + $sgstTotal + $igstTotal, 2);
+        $total = round($taxableValue + $gstAmount + $deliveryFee, 2);
 
         return [
+            'items' => $pricedItemsOut,
             'delivery_fee' => $deliveryFee,
             'discount_amount' => $discount,
             'promo_claimed' => $claimed,
+            'taxable_value' => round($taxableValue, 2),
+            'cgst_total' => round($cgstTotal, 2),
+            'sgst_total' => round($sgstTotal, 2),
+            'igst_total' => round($igstTotal, 2),
+            'gst_amount' => $gstAmount,
+            'seller_gstin' => $gstConfigured ? $gstin : null,
             'total' => $total,
         ];
     }
@@ -145,6 +211,8 @@ class OrderController
             'active' => $claimed < $limit,
             'free_delivery_threshold' => self::FREE_DELIVERY_THRESHOLD,
             'delivery_fee' => self::DELIVERY_FEE,
+            'gst_configured' => trim((string) ($_ENV['BUSINESS_GSTIN'] ?? '')) !== '',
+            'business_state' => trim((string) ($_ENV['BUSINESS_STATE'] ?? '')),
         ]);
     }
 
@@ -177,7 +245,7 @@ class OrderController
 
         $pdo = Database::conn();
         $pdo->beginTransaction();
-        $pricing = $this->applyPromoAndFee($pdo, $total);
+        $pricing = $this->priceOrder($pdo, $items, $total, (string) ($address['state'] ?? ''));
         $pdo->commit();
 
         try {
@@ -187,11 +255,12 @@ class OrderController
         }
 
         $pdo->prepare(
-            "INSERT INTO pending_razorpay_orders (razorpay_order_id, user_id, amount, items_subtotal, delivery_fee, discount_amount, promo_first100, items_json, address_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "INSERT INTO pending_razorpay_orders (razorpay_order_id, user_id, amount, items_subtotal, delivery_fee, discount_amount, promo_first100, taxable_value, cgst_total, sgst_total, igst_total, gst_amount, items_json, address_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )->execute([
             $order['id'], $userId, $pricing['total'], $total, $pricing['delivery_fee'],
             $pricing['discount_amount'], $pricing['promo_claimed'] ? 1 : 0,
-            json_encode($items), json_encode($address),
+            $pricing['taxable_value'], $pricing['cgst_total'], $pricing['sgst_total'], $pricing['igst_total'], $pricing['gst_amount'],
+            json_encode($pricing['items']), json_encode($address),
         ]);
 
         Response::ok([
@@ -202,6 +271,11 @@ class OrderController
             'delivery_fee' => $pricing['delivery_fee'],
             'discount_amount' => $pricing['discount_amount'],
             'promo_first100' => $pricing['promo_claimed'],
+            'taxable_value' => $pricing['taxable_value'],
+            'cgst_total' => $pricing['cgst_total'],
+            'sgst_total' => $pricing['sgst_total'],
+            'igst_total' => $pricing['igst_total'],
+            'gst_amount' => $pricing['gst_amount'],
         ]);
     }
 
@@ -305,9 +379,16 @@ class OrderController
         $items = json_decode($pending['items_json'], true) ?? [];
         $address = json_decode($pending['address_json'], true) ?? [];
         $pricing = [
+            'items' => $items,
             'delivery_fee' => (float) $pending['delivery_fee'],
             'discount_amount' => (float) $pending['discount_amount'],
             'promo_claimed' => (bool) $pending['promo_first100'],
+            'taxable_value' => (float) $pending['taxable_value'],
+            'cgst_total' => (float) $pending['cgst_total'],
+            'sgst_total' => (float) $pending['sgst_total'],
+            'igst_total' => (float) $pending['igst_total'],
+            'gst_amount' => (float) $pending['gst_amount'],
+            'seller_gstin' => trim((string) ($_ENV['BUSINESS_GSTIN'] ?? '')) ?: null,
             'total' => (float) $pending['amount'],
         ];
 
@@ -346,31 +427,35 @@ class OrderController
         $pdo->beginTransaction();
         try {
             if ($pricing === null) {
-                $pricing = $this->applyPromoAndFee($pdo, $itemsSubtotal);
+                $pricing = $this->priceOrder($pdo, $items, $itemsSubtotal, (string) ($address['state'] ?? ''));
             }
             $total = $pricing['total'];
+            $pricedItems = $pricing['items'] ?? $items;
 
             $stmt = $pdo->prepare(
-                "INSERT INTO orders (order_code, user_id, total_amount, items_subtotal, delivery_fee, discount_amount, promo_first100, payment_method, razorpay_order_id, razorpay_payment_id, address_name, address_phone, address_line, address_city, address_state, address_pin)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                "INSERT INTO orders (order_code, user_id, total_amount, items_subtotal, delivery_fee, discount_amount, promo_first100, taxable_value, cgst_total, sgst_total, igst_total, gst_amount, seller_gstin, payment_method, razorpay_order_id, razorpay_payment_id, address_name, address_phone, address_line, address_city, address_state, address_pin)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             );
             $code = $this->orderCode();
             $stmt->execute([
                 $code, $userId, $total, $itemsSubtotal, $pricing['delivery_fee'], $pricing['discount_amount'],
-                $pricing['promo_claimed'] ? 1 : 0, $paymentMethod, $razorpayOrderId, $razorpayPaymentId,
+                $pricing['promo_claimed'] ? 1 : 0, $pricing['taxable_value'], $pricing['cgst_total'],
+                $pricing['sgst_total'], $pricing['igst_total'], $pricing['gst_amount'], $pricing['seller_gstin'] ?? null,
+                $paymentMethod, $razorpayOrderId, $razorpayPaymentId,
                 $address['name'] ?? '', $address['phone'] ?? '', $address['line'] ?? '',
                 $address['city'] ?? '', $address['state'] ?? '', $address['pin'] ?? '',
             ]);
             $orderId = (int) $pdo->lastInsertId();
 
             $itemStmt = $pdo->prepare(
-                "INSERT INTO order_items (order_id, product_id, product_name, product_image, qty, unit_price, line_total)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)"
+                "INSERT INTO order_items (order_id, product_id, product_name, product_image, qty, unit_price, gst_rate, hsn_code, line_total, taxable_value, cgst_amount, sgst_amount, igst_amount)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             );
-            foreach ($items as $it) {
+            foreach ($pricedItems as $it) {
                 $itemStmt->execute([
                     $orderId, $it['product_id'] ?? null, $it['name'] ?? '', $it['image'] ?? null,
-                    $it['qty'], $it['price'], $it['price'] * $it['qty'],
+                    $it['qty'], $it['price'], $it['gst_rate'] ?? 0, $it['hsn_code'] ?? null, $it['price'] * $it['qty'],
+                    $it['taxable_value'] ?? 0, $it['cgst_amount'] ?? 0, $it['sgst_amount'] ?? 0, $it['igst_amount'] ?? 0,
                 ]);
             }
 

@@ -70,8 +70,8 @@ class ProductController
         $b = $this->body();
         $pdo = Database::conn();
         $stmt = $pdo->prepare(
-            "INSERT INTO products (category_id, name, description, color, color_label, color_hex, size, sizes, price, bulk_price, image_url, gallery, badge_tag, rating, reviews_count, weight_grams)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "INSERT INTO products (category_id, name, description, color, color_label, color_hex, size, sizes, price, gst_rate, hsn_code, bulk_price, image_url, gallery, badge_tag, rating, reviews_count, weight_grams)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         );
         $stmt->execute([
             $b['category_id'] ?? null,
@@ -83,6 +83,8 @@ class ProductController
             $b['size'] ?? null,
             $this->jsonListField($b, 'sizes'),
             $b['price'] ?? 0,
+            $b['gst_rate'] ?? 18.00,
+            $b['hsn_code'] ?? null,
             $b['bulk_price'] ?? null,
             $b['image_url'] ?? null,
             $this->jsonListField($b, 'gallery'),
@@ -101,7 +103,7 @@ class ProductController
         $b = $this->body();
         $pdo = Database::conn();
         $stmt = $pdo->prepare(
-            "UPDATE products SET category_id=?, name=?, description=?, color=?, color_label=?, color_hex=?, size=?, sizes=?, price=?, bulk_price=?, image_url=?, gallery=?, badge_tag=?, rating=?, reviews_count=?, weight_grams=? WHERE id=?"
+            "UPDATE products SET category_id=?, name=?, description=?, color=?, color_label=?, color_hex=?, size=?, sizes=?, price=?, gst_rate=?, hsn_code=?, bulk_price=?, image_url=?, gallery=?, badge_tag=?, rating=?, reviews_count=?, weight_grams=? WHERE id=?"
         );
         $stmt->execute([
             $b['category_id'] ?? null,
@@ -113,6 +115,8 @@ class ProductController
             $b['size'] ?? null,
             $this->jsonListField($b, 'sizes'),
             $b['price'] ?? 0,
+            $b['gst_rate'] ?? 18.00,
+            $b['hsn_code'] ?? null,
             $b['bulk_price'] ?? null,
             $b['image_url'] ?? null,
             $this->jsonListField($b, 'gallery'),
