@@ -99,6 +99,17 @@ class OrderController
         return strtolower(trim($a)) === strtolower(trim($b));
     }
 
+    /**
+     * Frees a first-100 promo slot back up when an order that claimed one is
+     * cancelled, so the spot becomes available to the next customer again.
+     * Must be called inside an already-open transaction on $pdo.
+     */
+    private function releasePromoSlot(\PDO $pdo): void
+    {
+        $pdo->prepare("SELECT claimed_count FROM promo_counters WHERE promo_key = 'first100' FOR UPDATE")->execute();
+        $pdo->prepare("UPDATE promo_counters SET claimed_count = GREATEST(claimed_count - 1, 0) WHERE promo_key = 'first100'")->execute();
+    }
+
     /** Flat delivery fee for subtotals under the free-delivery threshold — applies to everyone, permanently. */
     private const FREE_DELIVERY_THRESHOLD = 1499.0;
     private const DELIVERY_FEE = 49.0;
@@ -572,7 +583,7 @@ class OrderController
     {
         $userId = Auth::requireUser();
         $pdo = Database::conn();
-        $stmt = $pdo->prepare("SELECT id, status, payment_method, razorpay_payment_id, refund_id FROM orders WHERE order_code = ? AND user_id = ?");
+        $stmt = $pdo->prepare("SELECT id, status, payment_method, razorpay_payment_id, refund_id, promo_first100 FROM orders WHERE order_code = ? AND user_id = ?");
         $stmt->execute([$code, $userId]);
         $order = $stmt->fetch();
         if (!$order) {
@@ -582,8 +593,13 @@ class OrderController
             Response::error('This order can no longer be cancelled — it has already been confirmed.');
         }
 
+        $pdo->beginTransaction();
         $pdo->prepare("UPDATE orders SET status = 'Cancelled' WHERE id = ?")->execute([$order['id']]);
         $this->logStatus($pdo, (int) $order['id'], 'Cancelled');
+        if ($order['promo_first100']) {
+            $this->releasePromoSlot($pdo);
+        }
+        $pdo->commit();
 
         $refund = $this->refundIfPaid($pdo, $order);
         // The customer only ever sees a generic outcome — refundIfPaid()'s
@@ -835,15 +851,23 @@ class OrderController
         Auth::requireAdmin();
         $pdo = Database::conn();
 
-        $stmt = $pdo->prepare("SELECT id, order_code, payment_method, razorpay_payment_id, refund_id FROM orders WHERE id = ?");
+        $stmt = $pdo->prepare("SELECT id, order_code, status, payment_method, razorpay_payment_id, refund_id, promo_first100 FROM orders WHERE id = ?");
         $stmt->execute([$id]);
         $order = $stmt->fetch();
         if (!$order) {
             Response::error('Order not found.', 404);
         }
+        if ($order['status'] === 'Cancelled') {
+            Response::error('This order is already cancelled.');
+        }
 
+        $pdo->beginTransaction();
         $pdo->prepare("UPDATE orders SET status = 'Cancelled' WHERE id = ?")->execute([$id]);
         $this->logStatus($pdo, (int) $id, 'Cancelled');
+        if ($order['promo_first100']) {
+            $this->releasePromoSlot($pdo);
+        }
+        $pdo->commit();
 
         $refund = $this->refundIfPaid($pdo, $order);
         if ($user = $this->customerFor($pdo, (int) $id)) {
@@ -864,7 +888,7 @@ class OrderController
         Auth::requireAdmin();
         $pdo = Database::conn();
 
-        $stmt = $pdo->prepare("SELECT id, status, refund_id FROM orders WHERE id = ?");
+        $stmt = $pdo->prepare("SELECT id, status, refund_id, promo_first100 FROM orders WHERE id = ?");
         $stmt->execute([$id]);
         $order = $stmt->fetch();
         if (!$order) {
@@ -883,9 +907,16 @@ class OrderController
         $prevStmt->execute([$id]);
         $restoredStatus = $prevStmt->fetchColumn() ?: 'Placed';
 
+        $pdo->beginTransaction();
         $pdo->prepare("UPDATE orders SET status = ?, refund_status = NULL, refund_error = NULL WHERE id = ?")
             ->execute([$restoredStatus, $id]);
         $this->logStatus($pdo, (int) $id, $restoredStatus);
+        if ($order['promo_first100']) {
+            // Best-effort — the order already carries its original discount either way, so
+            // this is just keeping the counter in sync, not re-deciding eligibility.
+            $pdo->prepare("UPDATE promo_counters SET claimed_count = claimed_count + 1 WHERE promo_key = 'first100'")->execute();
+        }
+        $pdo->commit();
 
         Response::ok(['status' => $restoredStatus]);
     }
