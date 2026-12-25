@@ -63,7 +63,7 @@ class OrderController
             throw new \RuntimeException('Your cart is empty.');
         }
         $pdo = Database::conn();
-        $stmt = $pdo->prepare("SELECT id, name, image_url, price, gst_rate, hsn_code FROM products WHERE id = ? AND is_hidden = 0");
+        $stmt = $pdo->prepare("SELECT id, name, image_url, price, gst_rate, hsn_code, weight_grams FROM products WHERE id = ? AND is_hidden = 0");
 
         $items = [];
         $total = 0.0;
@@ -87,10 +87,21 @@ class OrderController
                 'price' => $price,
                 'gst_rate' => (float) $product['gst_rate'],
                 'hsn_code' => $product['hsn_code'],
+                'weight_grams' => (int) $product['weight_grams'],
             ];
             $total += $price * $qty;
         }
         return [$items, $total];
+    }
+
+    /** Total parcel weight for a priced cart, matching DelhiveryService's own floor of 50g for an empty/near-zero cart. */
+    private function cartWeightGrams(array $items): int
+    {
+        $grams = 0;
+        foreach ($items as $it) {
+            $grams += (int) ($it['weight_grams'] ?? 150) * (int) $it['qty'];
+        }
+        return max($grams, 50);
     }
 
     /** Case/whitespace-insensitive state match — buyer's typed state vs. the business's registered state. */
@@ -116,6 +127,35 @@ class OrderController
     private const FIRST100_DISCOUNT_RATE = 0.10;
 
     /**
+     * The real delivery charge for this cart. Below the free-delivery
+     * threshold it's always free regardless of courier cost (the seller
+     * absorbs it, same as before this existed). Above that, once Delhivery
+     * is actually switched on (DELHIVERY_ENABLED=true) and we have a
+     * destination pincode, it's a live Surface/Express quote for the cart's
+     * real weight; otherwise it falls back to the flat fee — either because
+     * Delhivery isn't live yet, or because the live lookup itself failed
+     * (unserviceable pincode, courier API down), in which case we still let
+     * the order through rather than blocking checkout over a transient
+     * courier-API failure.
+     */
+    private function resolveDeliveryFee(array $items, float $itemsSubtotal, string $destPin, string $paymentMethod, string $shippingMode): float
+    {
+        if ($itemsSubtotal >= self::FREE_DELIVERY_THRESHOLD) {
+            return 0.0;
+        }
+        if (($_ENV['DELHIVERY_ENABLED'] ?? 'false') !== 'true' || $destPin === '') {
+            return self::DELIVERY_FEE;
+        }
+        try {
+            $weight = $this->cartWeightGrams($items);
+            $rate = (new DelhiveryService())->getRate($destPin, $weight, $shippingMode, $paymentMethod);
+            return $rate['fee'];
+        } catch (\Throwable $e) {
+            return self::DELIVERY_FEE;
+        }
+    }
+
+    /**
      * Computes the delivery fee, the first-100-orders discount (claimed
      * atomically via a row lock on promo_counters, held for the rest of the
      * caller's transaction so concurrent checkouts can never claim more
@@ -128,9 +168,11 @@ class OrderController
      *
      * Must be called inside an already-open transaction on $pdo.
      */
-    private function priceOrder(\PDO $pdo, array $items, float $itemsSubtotal, string $buyerState): array
-    {
-        $deliveryFee = $itemsSubtotal >= self::FREE_DELIVERY_THRESHOLD ? 0.0 : self::DELIVERY_FEE;
+    private function priceOrder(
+        \PDO $pdo, array $items, float $itemsSubtotal, string $buyerState,
+        string $destPin = '', string $paymentMethod = 'COD', string $shippingMode = 'Surface'
+    ): array {
+        $deliveryFee = $this->resolveDeliveryFee($items, $itemsSubtotal, $destPin, $paymentMethod, $shippingMode);
 
         $stmt = $pdo->prepare("SELECT claimed_count, limit_count FROM promo_counters WHERE promo_key = 'first100' FOR UPDATE");
         $stmt->execute();
@@ -194,6 +236,7 @@ class OrderController
         return [
             'items' => $pricedItemsOut,
             'delivery_fee' => $deliveryFee,
+            'shipping_mode' => $shippingMode,
             'discount_amount' => $discount,
             'promo_claimed' => $claimed,
             'taxable_value' => round($taxableValue, 2),
@@ -227,6 +270,57 @@ class OrderController
         ]);
     }
 
+    private function sanitizeShippingMode($mode): string
+    {
+        return $mode === 'Express' ? 'Express' : 'Surface';
+    }
+
+    /**
+     * POST /api/shipping/quote — live Surface + Express delivery quotes for
+     * the cart's real weight and a destination pincode, used by the Cart
+     * page to show a price per mode before checkout. If Delhivery isn't
+     * switched on yet, just reports the existing flat fee instead (no mode
+     * choice) so the cart UI still works unchanged in the meantime.
+     */
+    public function quoteShipping(): void
+    {
+        $b = $this->body();
+        $pin = preg_replace('/\D/', '', (string) ($b['pin'] ?? ''));
+        $paymentMethod = ($b['payment_method'] ?? 'COD') === 'Razorpay' ? 'Razorpay' : 'COD';
+
+        try {
+            [$items, $total] = $this->pricedItems($b['items'] ?? []);
+        } catch (\RuntimeException $e) {
+            Response::error($e->getMessage());
+        }
+
+        if ($total >= self::FREE_DELIVERY_THRESHOLD) {
+            Response::ok(['live' => false, 'modes' => [], 'flat_fee' => 0.0]);
+            return;
+        }
+        if (($_ENV['DELHIVERY_ENABLED'] ?? 'false') !== 'true') {
+            Response::ok(['live' => false, 'modes' => [], 'flat_fee' => self::DELIVERY_FEE]);
+            return;
+        }
+        if (strlen($pin) !== 6) {
+            Response::error('Enter a valid 6-digit delivery pincode.');
+        }
+
+        $weight = $this->cartWeightGrams($items);
+        try {
+            $rates = (new DelhiveryService())->getRates($pin, $weight, $paymentMethod);
+        } catch (\Throwable $e) {
+            Response::ok(['live' => false, 'modes' => [], 'flat_fee' => self::DELIVERY_FEE]);
+            return;
+        }
+        if (!$rates) {
+            Response::ok(['live' => false, 'modes' => [], 'flat_fee' => self::DELIVERY_FEE, 'unserviceable' => true]);
+            return;
+        }
+
+        Response::ok(['live' => true, 'modes' => $rates, 'weight_grams' => $weight]);
+    }
+
     /**
      * POST /api/payments/razorpay/order — creates the Razorpay order for the
      * cart total and persists the full pending order (items + address) in
@@ -246,6 +340,7 @@ class OrderController
 
         $b = $this->body();
         $address = $b['address'] ?? [];
+        $shippingMode = $this->sanitizeShippingMode($b['shipping_mode'] ?? null);
 
         try {
             [$items, $total] = $this->pricedItems($b['items'] ?? []);
@@ -256,7 +351,7 @@ class OrderController
 
         $pdo = Database::conn();
         $pdo->beginTransaction();
-        $pricing = $this->priceOrder($pdo, $items, $total, (string) ($address['state'] ?? ''));
+        $pricing = $this->priceOrder($pdo, $items, $total, (string) ($address['state'] ?? ''), (string) ($address['pin'] ?? ''), 'Razorpay', $shippingMode);
         $pdo->commit();
 
         try {
@@ -266,9 +361,9 @@ class OrderController
         }
 
         $pdo->prepare(
-            "INSERT INTO pending_razorpay_orders (razorpay_order_id, user_id, amount, items_subtotal, delivery_fee, discount_amount, promo_first100, taxable_value, cgst_total, sgst_total, igst_total, gst_amount, items_json, address_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "INSERT INTO pending_razorpay_orders (razorpay_order_id, user_id, amount, items_subtotal, delivery_fee, shipping_mode, discount_amount, promo_first100, taxable_value, cgst_total, sgst_total, igst_total, gst_amount, items_json, address_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )->execute([
-            $order['id'], $userId, $pricing['total'], $total, $pricing['delivery_fee'],
+            $order['id'], $userId, $pricing['total'], $total, $pricing['delivery_fee'], $pricing['shipping_mode'],
             $pricing['discount_amount'], $pricing['promo_claimed'] ? 1 : 0,
             $pricing['taxable_value'], $pricing['cgst_total'], $pricing['sgst_total'], $pricing['igst_total'], $pricing['gst_amount'],
             json_encode($pricing['items']), json_encode($address),
@@ -280,6 +375,7 @@ class OrderController
             'key_id' => $_ENV['RAZORPAY_KEY_ID'] ?? '',
             'items_subtotal' => $total,
             'delivery_fee' => $pricing['delivery_fee'],
+            'shipping_mode' => $pricing['shipping_mode'],
             'discount_amount' => $pricing['discount_amount'],
             'promo_first100' => $pricing['promo_claimed'],
             'taxable_value' => $pricing['taxable_value'],
@@ -321,6 +417,7 @@ class OrderController
         }
 
         $address = $b['address'] ?? [];
+        $shippingMode = $this->sanitizeShippingMode($b['shipping_mode'] ?? null);
 
         try {
             [$items, $total] = $this->pricedItems($b['items'] ?? []);
@@ -330,7 +427,7 @@ class OrderController
         }
 
         try {
-            $result = $this->createOrderRow($userId, $items, $address, $total, 'COD', null, null);
+            $result = $this->createOrderRow($userId, $items, $address, $total, 'COD', null, null, null, $shippingMode);
             Response::ok($result);
         } catch (\Throwable $e) {
             Response::error('Could not place the order. Please try again.', 500);
@@ -392,6 +489,7 @@ class OrderController
         $pricing = [
             'items' => $items,
             'delivery_fee' => (float) $pending['delivery_fee'],
+            'shipping_mode' => $this->sanitizeShippingMode($pending['shipping_mode'] ?? null),
             'discount_amount' => (float) $pending['discount_amount'],
             'promo_claimed' => (bool) $pending['promo_first100'],
             'taxable_value' => (float) $pending['taxable_value'],
@@ -432,24 +530,24 @@ class OrderController
     private function createOrderRow(
         int $userId, array $items, array $address, float $itemsSubtotal,
         string $paymentMethod, ?string $razorpayOrderId, ?string $razorpayPaymentId,
-        ?array $pricing = null
+        ?array $pricing = null, string $shippingMode = 'Surface'
     ): array {
         $pdo = Database::conn();
         $pdo->beginTransaction();
         try {
             if ($pricing === null) {
-                $pricing = $this->priceOrder($pdo, $items, $itemsSubtotal, (string) ($address['state'] ?? ''));
+                $pricing = $this->priceOrder($pdo, $items, $itemsSubtotal, (string) ($address['state'] ?? ''), (string) ($address['pin'] ?? ''), $paymentMethod, $shippingMode);
             }
             $total = $pricing['total'];
             $pricedItems = $pricing['items'] ?? $items;
 
             $stmt = $pdo->prepare(
-                "INSERT INTO orders (order_code, user_id, total_amount, items_subtotal, delivery_fee, discount_amount, promo_first100, taxable_value, cgst_total, sgst_total, igst_total, gst_amount, seller_gstin, payment_method, razorpay_order_id, razorpay_payment_id, address_name, address_phone, address_line, address_city, address_state, address_pin)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                "INSERT INTO orders (order_code, user_id, total_amount, items_subtotal, delivery_fee, shipping_mode, discount_amount, promo_first100, taxable_value, cgst_total, sgst_total, igst_total, gst_amount, seller_gstin, payment_method, razorpay_order_id, razorpay_payment_id, address_name, address_phone, address_line, address_city, address_state, address_pin)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             );
             $code = $this->orderCode();
             $stmt->execute([
-                $code, $userId, $total, $itemsSubtotal, $pricing['delivery_fee'], $pricing['discount_amount'],
+                $code, $userId, $total, $itemsSubtotal, $pricing['delivery_fee'], $pricing['shipping_mode'] ?? $shippingMode, $pricing['discount_amount'],
                 $pricing['promo_claimed'] ? 1 : 0, $pricing['taxable_value'], $pricing['cgst_total'],
                 $pricing['sgst_total'], $pricing['igst_total'], $pricing['gst_amount'], $pricing['seller_gstin'] ?? null,
                 $paymentMethod, $razorpayOrderId, $razorpayPaymentId,

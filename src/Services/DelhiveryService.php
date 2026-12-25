@@ -175,7 +175,7 @@ class DelhiveryService
                 'breadth' => 10,
                 'height' => 5,
                 'packaging_type' => 'BOX',
-                'shipping_mode' => 'SURFACE',
+                'shipping_mode' => strtoupper($order['shipping_mode'] ?? 'Surface'),
             ]],
         ];
         if ($payload['payment_mode'] === 'COD') {
@@ -209,6 +209,75 @@ class DelhiveryService
     public function trackByAwb(string $awb): array
     {
         return $this->callTool('get-awb-transit-history', ['awb_number' => $awb]);
+    }
+
+    /** Our 'Surface'/'Express' labels → the classic rate API's single-letter "md" param. */
+    private const RATE_MODE_CODES = ['Surface' => 'S', 'Express' => 'E'];
+
+    /**
+     * Live freight quote via Delhivery's classic "kinko invoice charges" rate
+     * calculator — same account/token as the pincode lookup and reverse
+     * pickup above. Confirmed live by direct curl test: needs no client-name
+     * param, and returns a single-element JSON array with `total_amount` as
+     * the all-in charge (freight + fuel/peak surcharges + GST Delhivery
+     * itself charges on the freight service — not a tax we charge the
+     * customer) and `charged_weight` as the slab actually billed. An
+     * unserviceable route comes back as HTTP 400 with an `error` key.
+     */
+    public function getRate(string $destPin, int $weightGrams, string $mode, string $paymentType): array
+    {
+        $md = self::RATE_MODE_CODES[$mode] ?? 'S';
+        $query = http_build_query([
+            'md' => $md,
+            'ss' => 'Delivered',
+            'd_pin' => $destPin,
+            'o_pin' => $this->env('DELHIVERY_RETURN_PIN'),
+            'cgm' => max($weightGrams, 1),
+            'pt' => $paymentType === 'COD' ? 'COD' : 'Pre-paid',
+        ]);
+
+        $ch = curl_init('https://track.delhivery.com/api/kinko/v1/invoice/charges/.json?' . $query);
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HTTPHEADER => ['Authorization: Token ' . $this->env('DELHIVERY_API_TOKEN'), 'Accept: application/json'],
+            CURLOPT_TIMEOUT => 15,
+        ]);
+        $raw = curl_exec($ch);
+        $status = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+
+        $data = json_decode((string) $raw, true);
+        $quote = is_array($data) ? ($data[0] ?? null) : null;
+        if ($status !== 200 || !is_array($quote) || !isset($quote['total_amount'])) {
+            $reason = is_array($data) ? ($data['error'] ?? $raw) : $raw;
+            throw new RuntimeException("Delhivery rate lookup failed for pin {$destPin} ({$mode}): {$reason}");
+        }
+
+        return [
+            'mode' => $mode,
+            'fee' => round((float) $quote['total_amount'], 2),
+            'zone' => $quote['zone'] ?? null,
+            'charged_weight' => (int) ($quote['charged_weight'] ?? $weightGrams),
+        ];
+    }
+
+    /**
+     * Both Surface and Express quotes for one destination + weight. A mode
+     * that fails (e.g. air not serviceable on that route) is simply left out
+     * rather than failing the whole lookup — the caller just gets fewer
+     * options back.
+     */
+    public function getRates(string $destPin, int $weightGrams, string $paymentType): array
+    {
+        $rates = [];
+        foreach (array_keys(self::RATE_MODE_CODES) as $mode) {
+            try {
+                $rates[] = $this->getRate($destPin, $weightGrams, $mode, $paymentType);
+            } catch (RuntimeException $e) {
+                // skip this mode
+            }
+        }
+        return $rates;
     }
 
     /** Standard Indian state/UT codes — Delhivery's pincode API only returns the code (e.g. "DL"), not the full name the classic order API expects. */

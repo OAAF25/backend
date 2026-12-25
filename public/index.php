@@ -105,6 +105,7 @@ $router->get('/api/reviews', [ReviewController::class, 'index']);
 $router->post('/api/reviews', [ReviewController::class, 'store']);
 $router->post('/api/contact', [ContactController::class, 'store']);
 $router->get('/api/promo/first100', [OrderController::class, 'promoStatus']);
+$router->post('/api/shipping/quote', [OrderController::class, 'quoteShipping']);
 
 // Razorpay webhook — server-to-server, verified via signature, not session/CSRF
 $router->post('/api/webhooks/razorpay', [OrderController::class, 'webhook']);
