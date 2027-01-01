@@ -192,7 +192,13 @@ class DelhiveryService
             'sku_name' => $skuName,
             'quantity' => 1,
             'unit_price' => (float) $order['total_amount'],
-            'non_taxable' => true,
+            // Indian B2C retail prices are always tax-inclusive, so this is
+            // treated as already-including-tax: Delhivery backs the tax
+            // portion out of it for the Subtotal/Tax split on their own
+            // invoice, without changing the total — it should keep matching
+            // the real amount the customer paid either way.
+            'non_taxable' => false,
+            'hsn_code' => '4202',
             'weight' => $weightGrams,
             'length' => 15,
             'breadth' => 10,
