@@ -139,6 +139,13 @@ class DelhiveryService
      * into Delhivery's schema (verified live against the create-sale-order-b2c
      * / manifest-order-b2c tool contracts).
      */
+    /** "Dhiraj Gabhane" -> ['Dhiraj', 'Gabhane']; a single word becomes its own last name since the tool requires a non-empty string for both. */
+    private function splitName(string $fullName): array
+    {
+        $parts = preg_split('/\s+/', trim($fullName), 2);
+        return [$parts[0] ?? $fullName, $parts[1] ?? ($parts[0] ?? $fullName)];
+    }
+
     public function createAndManifest(array $order, array $items): array
     {
         $weightGrams = 0;
@@ -147,36 +154,49 @@ class DelhiveryService
         }
         $weightGrams = max($weightGrams, 50);
 
+        [$firstName, $lastName] = $this->splitName((string) $order['address_name']);
+        $phone = preg_replace('/\D/', '', (string) $order['address_phone']);
+
+        // The real create-sale-order-b2c schema (confirmed live via this MCP
+        // server's own tools/list) is flat — one sku/box per call, no nested
+        // shipping_address/items/box_list objects — and always requires the
+        // billing_address_* fields even when they're identical to shipping.
+        $totalQty = array_sum(array_map(fn($it) => (int) $it['qty'], $items));
+        $totalValue = array_sum(array_map(fn($it) => (float) $it['unit_price'] * (int) $it['qty'], $items));
+        $unitPrice = $totalQty > 0 ? round($totalValue / $totalQty, 2) : 0.0;
+        $skuCode = count($items) === 1 ? ('OAA-' . $items[0]['product_id']) : ('OAA-MULTI-' . $order['order_code']);
+        $skuName = implode(', ', array_map(fn($it) => $it['product_name'] . ' x' . $it['qty'], $items));
+
         $payload = [
             'channel_id' => $this->env('DELHIVERY_CHANNEL_ID'),
             'source_order_number' => $order['order_code'],
             'facility_id' => $this->env('DELHIVERY_FACILITY_ID'),
             'client_warehouse_uuid' => $this->env('DELHIVERY_WAREHOUSE_UUID'),
             'payment_mode' => $order['payment_method'] === 'COD' ? 'COD' : 'PREPAID',
-            'shipping_address' => [
-                'first_name' => $order['address_name'],
-                'phone' => preg_replace('/\D/', '', (string) $order['address_phone']),
-                'address_line1' => $order['address_line'],
-                'pin_code' => $order['address_pin'],
-                'city' => $order['address_city'],
-                'country' => 'IN',
-            ],
+            'first_name' => $firstName,
+            'last_name' => $lastName,
+            'phone' => $phone,
+            'address_line1' => $order['address_line'],
+            'pin_code' => $order['address_pin'],
+            'city' => $order['address_city'],
+            'country' => 'IN',
             'billing_same_as_shipping' => true,
-            'items' => array_map(fn($it) => [
-                'sku_code' => 'OAA-' . $it['product_id'],
-                'sku_name' => $it['product_name'],
-                'quantity' => (int) $it['qty'],
-                'unit_price' => (float) $it['unit_price'],
-                'non_taxable' => true,
-            ], $items),
-            'box_list' => [[
-                'weight' => $weightGrams,
-                'length' => 15,
-                'breadth' => 10,
-                'height' => 5,
-                'packaging_type' => 'BOX',
-                'shipping_mode' => strtoupper($order['shipping_mode'] ?? 'Surface'),
-            ]],
+            'billing_address_first_name' => $firstName,
+            'billing_address_last_name' => $lastName,
+            'billing_address_phone' => $phone,
+            'billing_address_address_line1' => $order['address_line'],
+            'billing_address_pin_code' => $order['address_pin'],
+            'sku_code' => $skuCode,
+            'sku_name' => $skuName,
+            'quantity' => $totalQty,
+            'unit_price' => $unitPrice,
+            'non_taxable' => true,
+            'weight' => $weightGrams,
+            'length' => 15,
+            'breadth' => 10,
+            'height' => 5,
+            'packaging_type' => 'BOX',
+            'shipping_mode' => strtoupper($order['shipping_mode'] ?? 'Surface'),
         ];
         if ($payload['payment_mode'] === 'COD') {
             $payload['cod_amount'] = (float) $order['total_amount'];
