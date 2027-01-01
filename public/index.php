@@ -118,6 +118,7 @@ $router->get('/api/orders/{id}', [OrderController::class, 'myOrder']);
 $router->put('/api/orders/{id}/cancel', [OrderController::class, 'myCancel']);
 $router->post('/api/orders/{code}/returns', [ReturnController::class, 'store']);
 $router->get('/api/orders/{code}/returns', [ReturnController::class, 'myList']);
+$router->get('/api/orders/{code}/delhivery-tracking', [OrderController::class, 'myTrackDelhivery']);
 $router->post('/api/uploads/return-photo', [UploadController::class, 'customerStore']);
 $router->get('/api/addresses', [AddressController::class, 'index']);
 $router->post('/api/addresses', [AddressController::class, 'store']);

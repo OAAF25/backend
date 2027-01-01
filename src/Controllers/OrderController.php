@@ -947,6 +947,34 @@ class OrderController
         Response::ok(['awb' => $awb, 'tracking' => $tracking]);
     }
 
+    /** GET /api/orders/{code}/delhivery-tracking — same live transit history, scoped to the logged-in customer's own order */
+    public function myTrackDelhivery(string $code): void
+    {
+        $userId = Auth::requireUser();
+        if (($_ENV['DELHIVERY_ENABLED'] ?? 'false') !== 'true') {
+            Response::error('Delhivery shipping is currently turned off.', 503);
+        }
+        $pdo = Database::conn();
+
+        $stmt = $pdo->prepare("SELECT id, delhivery_awb FROM orders WHERE order_code = ? AND user_id = ?");
+        $stmt->execute([$code, $userId]);
+        $order = $stmt->fetch();
+        if (!$order || !$order['delhivery_awb']) {
+            Response::error('This order has not been shipped with Delhivery yet.');
+        }
+
+        try {
+            $tracking = (new DelhiveryService())->trackByAwb($order['delhivery_awb']);
+        } catch (\Throwable $e) {
+            Response::error('Could not fetch tracking: ' . $e->getMessage(), 502);
+        }
+
+        $pdo->prepare("UPDATE orders SET delhivery_status = ?, delhivery_synced_at = NOW() WHERE id = ?")
+            ->execute([$tracking['delivery_status'] ?? null, $order['id']]);
+
+        Response::ok(['awb' => $order['delhivery_awb'], 'tracking' => $tracking]);
+    }
+
     /** PUT /api/admin/orders/{id}/cancel */
     public function cancel(string $id): void
     {
