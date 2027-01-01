@@ -199,6 +199,10 @@ class DelhiveryService
             // the real amount the customer paid either way.
             'non_taxable' => false,
             'hsn_code' => '4202',
+            // Custom tax class created in the Delhivery dashboard: 18% GST,
+            // "order item prices are inclusive of taxes by default" per
+            // their own UI — matches the comment above.
+            'tax_class_code' => 'GST18',
             'weight' => $weightGrams,
             'length' => 15,
             'breadth' => 10,
