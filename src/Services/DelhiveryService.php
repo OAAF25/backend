@@ -161,11 +161,13 @@ class DelhiveryService
         // server's own tools/list) is flat — one sku/box per call, no nested
         // shipping_address/items/box_list objects — and always requires the
         // billing_address_* fields even when they're identical to shipping.
-        $totalQty = array_sum(array_map(fn($it) => (int) $it['qty'], $items));
-        $totalValue = array_sum(array_map(fn($it) => (float) $it['unit_price'] * (int) $it['qty'], $items));
-        $unitPrice = $totalQty > 0 ? round($totalValue / $totalQty, 2) : 0.0;
         $skuCode = count($items) === 1 ? ('OAA-' . $items[0]['product_id']) : ('OAA-MULTI-' . $order['order_code']);
         $skuName = implode(', ', array_map(fn($it) => $it['product_name'] . ' x' . $it['qty'], $items));
+        // Declared value must be the real invoice total (item total incl.
+        // tax/discount, plus delivery) the customer actually paid — not the
+        // raw per-item price*qty — so the courier label/shipment value
+        // matches the tax invoice instead of quietly undercounting it.
+        // quantity=1 makes unit_price carry that whole amount cleanly.
 
         $payload = [
             'channel_id' => $this->env('DELHIVERY_CHANNEL_ID'),
@@ -188,8 +190,8 @@ class DelhiveryService
             'billing_address_pin_code' => $order['address_pin'],
             'sku_code' => $skuCode,
             'sku_name' => $skuName,
-            'quantity' => $totalQty,
-            'unit_price' => $unitPrice,
+            'quantity' => 1,
+            'unit_price' => (float) $order['total_amount'],
             'non_taxable' => true,
             'weight' => $weightGrams,
             'length' => 15,
