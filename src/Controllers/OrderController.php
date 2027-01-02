@@ -1056,7 +1056,7 @@ class OrderController
     {
         Auth::requireAdmin();
         $pdo = Database::conn();
-        $where = [];
+        $where = ["status != 'Cancelled'"];
         $params = [];
         if (!empty($_GET['from'])) {
             $where[] = 'DATE(placed_at) >= ?';
