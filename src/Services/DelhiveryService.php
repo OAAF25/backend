@@ -211,6 +211,17 @@ class DelhiveryService
             'height' => 5,
             'packaging_type' => 'BOX',
             'shipping_mode' => strtoupper($order['shipping_mode'] ?? 'Surface'),
+            // Delhivery's tax engine needs to compare the pickup state against
+            // the delivery state to decide CGST+SGST (intrastate) vs IGST
+            // (interstate) — without the seller's own address/state it can't
+            // make that comparison and silently computes zero tax.
+            'seller_name' => $this->env('DELHIVERY_PICKUP_LOCATION_NAME'),
+            'seller_gst_number' => $this->env('BUSINESS_GSTIN'),
+            'seller_address_address_line1' => $this->env('DELHIVERY_RETURN_ADD'),
+            'seller_address_pin_code' => $this->env('DELHIVERY_RETURN_PIN'),
+            'seller_address_city' => $this->env('DELHIVERY_RETURN_CITY'),
+            'seller_address_state' => $this->env('DELHIVERY_RETURN_STATE'),
+            'seller_address_country' => 'IN',
         ];
         if ($payload['payment_mode'] === 'COD') {
             $payload['cod_amount'] = (float) $order['total_amount'];
